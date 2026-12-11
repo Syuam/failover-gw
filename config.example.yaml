@@ -16,6 +16,16 @@ order_timeout: 360s
 stall_timeout: 60s
 
 # Failed hops cool down with exponential backoff.
+# Session affinity: conversations return to their last successful upstream
+# (prompt cache = real money). sticky_ttl: how long a home is remembered;
+# sticky_margin: success-rate deficit a home may carry and still win.
+sticky_ttl: 30m
+sticky_margin: 0.2
+
+# Dynamic demotion: measured chronic failure may cost an upstream at most
+# this many priority tiers (demotion only, never promotion).
+max_tier_escape: 1
+
 cooldown_base: 30s
 cooldown_max: 2m
 

@@ -89,6 +89,7 @@ type Engine struct {
 	health  *Health
 	metrics *metrics.Registry
 	stats   *upstreamStats
+	sticky  *stickyMap
 	log     *slog.Logger
 }
 
@@ -108,7 +109,7 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(), log: log}
+	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
 }
 
 func (e *Engine) Health() *Health { return e.health }
@@ -144,7 +145,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deadline := time.Now().Add(e.cfg.OrderTimeout.D())
-	order := e.plan(targets)
+	seed := sessionSeed(body)
+	order := e.plan(targets, seed, time.Now())
 
 	start := time.Now()
 	var lastErr error
@@ -180,6 +182,10 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		e.metrics.SetGauge("failover_upstream_success_rate", "EWMA delivery success rate per upstream",
 			func() float64 { sr, _ := e.stats.score(cand.up.Name); return sr }(), "upstream", cand.up.Name)
+		e.metrics.SetGauge("failover_upstream_composite_score", "Composite measured score per upstream",
+			e.stats.CompositeScore(cand.up.Name), "upstream", cand.up.Name)
+		e.metrics.SetGauge("failover_upstream_demotion", "Tier penalty imposed by measured evidence",
+			float64(e.stats.Demotion(cand.up.Name, e.cfg.MaxTierEscape)), "upstream", cand.up.Name)
 		if sr, ttft := e.stats.score(cand.up.Name); outcome == outcomeDelivered {
 			_ = sr
 			e.metrics.SetGauge("failover_upstream_ttft_seconds", "EWMA seconds to first effective byte",
@@ -236,6 +242,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		switch outcome {
 		case outcomeDelivered:
+			if e.cfg.StickyTTL.D() > 0 {
+				e.sticky.record(seed, cand.up.Name, time.Now())
+			}
 			e.metrics.Inc("failover_requests_total", "Requests by result",
 				"model", meta.Model, "result", "delivered")
 			return
@@ -305,8 +314,7 @@ func (e *Engine) authorized(r *http.Request) bool {
 // upstream with the better long-memory success rate — then the faster first
 // byte — goes first. Tiers are never crossed: priority is an operator's
 // cost/quality decision, measurement only breaks ties within it.
-func (e *Engine) plan(targets []config.Target) []candidate {
-	now := time.Now()
+func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time) []candidate {
 	var healthy, all []candidate
 	for _, t := range targets {
 		up, ok := e.cfg.UpstreamByName(t.Upstream)
@@ -327,13 +335,57 @@ func (e *Engine) plan(targets []config.Target) []candidate {
 		order = all
 	}
 	sort.SliceStable(order, func(i, j int) bool {
-		pi, pj := order[i].target.Priority, order[j].target.Priority
+		pi := order[i].target.Priority - e.stats.Demotion(order[i].up.Name, e.cfg.MaxTierEscape)
+		pj := order[j].target.Priority - e.stats.Demotion(order[j].up.Name, e.cfg.MaxTierEscape)
 		if pi != pj {
 			return pi > pj
 		}
 		return e.stats.betterThan(order[i].up.Name, order[j].up.Name)
 	})
+	order = e.applySticky(order, seed, now)
 	return order
+}
+
+// applySticky floats the conversation's remembered home upstream to the front
+// when it is already a candidate and not measurably much worse than the best
+// alternative. The home may lose its seat only to cooling (it then is not in
+// the healthy order at all) or to a composite-score deficit beyond the
+// configured margin — a cache hit is worth a small reliability difference,
+// not a large one.
+func (e *Engine) applySticky(order []candidate, seed uint64, now time.Time) []candidate {
+	if seed == 0 || e.cfg.StickyTTL.D() <= 0 || len(order) < 2 {
+		return order
+	}
+	home := e.sticky.home(seed, now)
+	if home == "" {
+		return order
+	}
+	homeIdx, homeProbe := -1, false
+	for i, c := range order {
+		if c.up.Name == home {
+			homeIdx, homeProbe = i, c.probe
+			break
+		}
+	}
+	if homeIdx <= 0 {
+		return order // already first, or absent (cooling / not a candidate)
+	}
+	if homeProbe {
+		return order // fail-open probes stay in configured order
+	}
+	// stickiness is measured on reliability only: a slower-but-dependable
+	// home still beats a fast stranger because the cache hit pays for the
+	// speed difference; only a real reliability gap breaks the affinity
+	bestSR := e.stats.SR(order[0].up.Name)
+	homeSR := e.stats.SR(home)
+	if homeSR+e.cfg.StickyMargin < bestSR {
+		return order // home degraded beyond what a cache hit is worth
+	}
+	out := make([]candidate, 0, len(order))
+	out = append(out, order[homeIdx])
+	out = append(out, order[:homeIdx]...)
+	out = append(out, order[homeIdx+1:]...)
+	return out
 }
 
 func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,

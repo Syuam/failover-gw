@@ -449,7 +449,7 @@ func TestAdaptiveTieOrdering(t *testing.T) {
 	orderFlips := 0
 	lastFirst := ""
 	for i := 0; i < 8; i++ {
-		order := eng.plan(cfg.Targets("m"))
+		order := eng.plan(cfg.Targets("m"), 0, time.Now())
 		if len(order) > 0 {
 			first := order[0].up.Name
 			if lastFirst != "" && first != lastFirst {
@@ -463,7 +463,7 @@ func TestAdaptiveTieOrdering(t *testing.T) {
 		}
 		time.Sleep(120 * time.Millisecond) // let cooldowns lapse so both stay candidates
 	}
-	finalOrder := eng.plan(cfg.Targets("m"))
+	finalOrder := eng.plan(cfg.Targets("m"), 0, time.Now())
 	if finalOrder[0].up.Name != "zzz-stable" {
 		t.Fatalf("measured-reliable upstream should lead the tie, got %q first", finalOrder[0].up.Name)
 	}
@@ -478,8 +478,135 @@ func TestPriorityTiersNeverCrossed(t *testing.T) {
 		eng.stats.Observe("a", false, 0) // a is measurably horrible
 		eng.stats.Observe("b", true, 0.1)
 	}
-	order := eng.plan(cfg.Targets("m"))
+	order := eng.plan(cfg.Targets("m"), 0, time.Now())
 	if order[0].up.Name != "a" {
 		t.Fatalf("priority tier must dominate measurement: got %q first", order[0].up.Name)
+	}
+}
+
+
+func TestDemotionHysteresis(t *testing.T) {
+	stats := newUpstreamStats()
+	// insufficient evidence: no demotion
+	stats.Observe("x", false, 0)
+	if d := stats.Demotion("x", 2); d != 0 {
+		t.Fatalf("single observation must not convict: demotion=%d", d)
+	}
+	// 2 more failures (n=3, sr≈0.42): one tier penalty
+	stats.Observe("x", false, 0)
+	stats.Observe("x", false, 0)
+	if d := stats.Demotion("x", 2); d != 1 {
+		t.Fatalf("moderate failure evidence should cost one tier, got %d", d)
+	}
+	// 3 more failures (n=6, sr≈0.18): two tier penalty
+	for i := 0; i < 3; i++ {
+		stats.Observe("x", false, 0)
+	}
+	if d := stats.Demotion("x", 2); d != 2 {
+		t.Fatalf("severe failure evidence should cost two tiers, got %d", d)
+	}
+	// deadband: a couple of successes inside the hysteresis zone must not free it
+	stats.Observe("x", true, 0.1)
+	stats.Observe("x", true, 0.1)
+	step1 := stats.Demotion("x", 2)
+	// heavy success run: promotion back to zero penalty
+	for i := 0; i < 12; i++ {
+		stats.Observe("x", true, 0.1)
+	}
+	if d := stats.Demotion("x", 2); d != 0 {
+		t.Fatalf("sustained recovery must clear demotion, got %d (was %d)", d, step1)
+	}
+	// maxEscape caps
+	stats2 := newUpstreamStats()
+	for i := 0; i < 8; i++ {
+		stats2.Observe("y", false, 0)
+	}
+	if d := stats2.Demotion("y", 1); d != 1 {
+		t.Fatalf("escape cap must bind: got %d want 1", d)
+	}
+}
+
+func TestStickySessionAffinity(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "from-a")
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	cfg := testConfig(t, a.URL, b.URL, time.Second, time.Second)
+	cfg.StickyTTL = config.Duration(5 * time.Minute)
+	cfg.StickyMargin = 0.15
+	// equal priorities: tie order falls back to name -> "a" wins by default
+	cfg.Models["m"][0].Priority = 5
+	cfg.Models["m"][1].Priority = 5
+	eng := newTestEngine(t, cfg)
+
+	// conversation with stable opening: first request lands on "a" (name order)
+	body1 := `{"model":"m","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello thread"}]}`
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body1))
+	rec1 := httptest.NewRecorder()
+	eng.ServeHTTP(rec1, req1)
+	firstUp := rec1.Header().Get("X-Failover-Upstream")
+
+	// give "a" a MILD measured deficit (composite ~0.86 vs 1.0: within the
+	// 0.15 margin): without stickiness the tie would flip to b, but the
+	// thread must still go home — cache hits are worth a small deficit.
+	for i := 0; i < 4; i++ {
+		eng.stats.Observe("a", false, 0)
+	}
+	for i := 0; i < 8; i++ {
+		eng.stats.Observe("a", true, 0.2)
+	}
+	for i := 0; i < 5; i++ {
+		eng.stats.Observe("b", true, 0.05)
+	}
+
+	body2 := `{"model":"m","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello thread"},{"role":"assistant","content":"hi"},{"role":"user","content":"follow up"}]}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body2))
+	rec2 := httptest.NewRecorder()
+	eng.ServeHTTP(rec2, req2)
+	if got := rec2.Header().Get("X-Failover-Upstream"); got != firstUp {
+		t.Fatalf("sticky thread must return home: first=%s second=%s", firstUp, got)
+	}
+
+	// an UNRELATED conversation gets no affinity and follows measurement
+	body3 := `{"model":"m","stream":true,"messages":[{"role":"user","content":"completely different"}]}`
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body3))
+	rec3 := httptest.NewRecorder()
+	eng.ServeHTTP(rec3, req3)
+	if got := rec3.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("unrelated conversation should follow measurement to b, got %s", got)
+	}
+
+	// but a BRUTALLY degraded home (composite far beyond margin) loses even
+	// its own thread: cache hits are not worth a dying provider
+	for i := 0; i < 14; i++ {
+		eng.stats.Observe("a", false, 0)
+	}
+	req4 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body2))
+	rec4 := httptest.NewRecorder()
+	eng.ServeHTTP(rec4, req4)
+	if got := rec4.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("brutally degraded home must lose its thread, got %s", got)
+	}
+}
+
+func TestStickyHomeLostWhenCooling(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "from-a")
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+	cfg := testConfig(t, a.URL, b.URL, time.Second, time.Second)
+	cfg.StickyTTL = config.Duration(5 * time.Minute)
+	eng := newTestEngine(t, cfg)
+
+	seed := sessionSeed([]byte(`{"messages":[{"role":"user","content":"thread x"}]}`))
+	eng.sticky.record(seed, "a", time.Now())
+	// a is cooling: sticky must not resurrect it
+	eng.health.Fail("a", time.Now())
+	order := eng.plan(cfg.Targets("m"), seed, time.Now())
+	if order[0].up.Name != "b" {
+		t.Fatalf("cooling home must lose sticky preference, got %q first", order[0].up.Name)
 	}
 }

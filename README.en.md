@@ -78,6 +78,26 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"my-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
+## Dynamic scoring and session affinity
+
+**Dynamic demotion (down only)**: each upstream's delivery success rate is
+continuously scored; chronic failures cost it tiers — at most `max_tier_escape`
+(default 1). Demotion never promotes: configured priority is the operator's
+cost ceiling no measurement may breach, but measured failure must yield
+because dead hops still burn upstream quota — loyalty to a bad provider costs
+more than crossing a tier. Promotion back needs sr>0.9 while demotion strikes
+at <0.6; the deadband stops flapping oscillation.
+
+**Session affinity** (`sticky_ttl`, default 30m): keeping a long conversation
+on one upstream harvests its prompt cache (cached tokens bill at a fraction),
+so each conversation — hashed from system + first user message — remembers
+its last successful upstream and prefers going home, as long as home is not
+cooling and its success-rate deficit stays within `sticky_margin` (default
+0.2). A dead home is abandoned instantly and memory rewrites to the survivor;
+a severely degraded home loses even its own threads — cache savings are not
+worth dying for. Speed differences never break affinity: a slower home beats
+a fast stranger.
+
 ## Measured tie-ordering
 
 Configured priority is a cost/quality tier and is **never crossed**; inside one

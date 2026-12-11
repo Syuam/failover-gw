@@ -87,6 +87,19 @@ type Config struct {
 	CooldownBase Duration `yaml:"cooldown_base"`
 	CooldownMax  Duration `yaml:"cooldown_max"`
 
+	// Session affinity: remember which upstream recently served a
+	// conversation so follow-ups return to it. Upstream prompt caches make
+	// sticky traffic dramatically cheaper, so a sticky home wins ties unless
+	// it is cooling or measurably worse than the best candidate by more than
+	// StickyMargin.
+	StickyTTL    Duration `yaml:"sticky_ttl"`    // how long a home is remembered; 0 disables stickiness
+	StickyMargin float64  `yaml:"sticky_margin"` // composite-score deficit the home may carry and still win
+
+	// Dynamic demotion: measured composite score may push an upstream DOWN
+	// the priority ladder (never up — configured priority is the operator's
+	// cost ceiling). MaxTierEscape caps how many tiers evidence may cost it.
+	MaxTierEscape int `yaml:"max_tier_escape"`
+
 	Upstreams []Upstream          `yaml:"upstreams"`
 	Models    map[string][]Target `yaml:"models"`
 }
@@ -99,6 +112,9 @@ const (
 	DefaultStallTimeout    = 60 * time.Second
 	DefaultCooldownBase    = 30 * time.Second
 	DefaultCooldownMax     = 2 * time.Minute
+	DefaultStickyTTL       = 30 * time.Minute
+	DefaultStickyMargin    = 0.15
+	DefaultMaxTierEscape   = 1
 )
 
 // Load reads path, expands ${ENV} references, applies defaults and validates.
@@ -133,6 +149,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StallTimeout <= 0 {
 		c.StallTimeout = Duration(DefaultStallTimeout)
+	}
+	if c.StickyTTL < 0 {
+		c.StickyTTL = 0
+	}
+	if c.StickyMargin <= 0 {
+		c.StickyMargin = DefaultStickyMargin
+	}
+	if c.MaxTierEscape < 0 {
+		c.MaxTierEscape = 0
 	}
 	if c.CooldownBase <= 0 {
 		c.CooldownBase = Duration(DefaultCooldownBase)

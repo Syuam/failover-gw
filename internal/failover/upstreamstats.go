@@ -18,10 +18,11 @@ type upstreamStats struct {
 }
 
 type statEntry struct {
-	sr    float64 // EWMA success rate, 0..1; starts optimistic at 1
-	ttft  float64 // EWMA seconds to first effective byte; 0 = unknown
-	n     uint64  // observations behind sr
-	alpha float64
+	sr       float64 // EWMA success rate, 0..1; starts optimistic at 1
+	ttft     float64 // EWMA seconds to first effective byte; 0 = unknown
+	n        uint64  // observations behind sr
+	alpha    float64
+	lastStep int // previous demotion verdict, for hysteresis deadband
 }
 
 func newUpstreamStats() *upstreamStats {
@@ -92,6 +93,82 @@ func (s *upstreamStats) betterThan(a, b string) bool {
 	}
 	// unknown tie: stable ordering by name keeps plans deterministic
 	return a < b
+}
+
+// compositeScore folds reliability and speed into one 0..1-ish figure.
+// Success rate dominates quadratically — a provider dying on a third of its
+// hops must score far below a flawless slow one; latency only breaks roughly
+// equal reliability, scaled against the fastest known first byte.
+func (s *upstreamStats) compositeScore(name string) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[name]
+	if !ok {
+		return 1.0 // no evidence: innocent until measured guilty
+	}
+	sr := e.sr
+	score := sr * sr
+	if e.ttft > 0 {
+		fastest := e.ttft
+		for _, o := range s.m {
+			if o.ttft > 0 && o.ttft < fastest {
+				fastest = o.ttft
+			}
+		}
+		ratio := fastest / e.ttft
+		if ratio > 1 {
+			ratio = 1
+		}
+		score *= 0.5 + 0.5*ratio
+	}
+	return score
+}
+
+// CompositeScore exports the measured composite score of one upstream.
+func (s *upstreamStats) CompositeScore(name string) float64 { return s.compositeScore(name) }
+
+// SR exports the measured EWMA success rate of one upstream.
+func (s *upstreamStats) SR(name string) float64 {
+	sr, _ := s.score(name)
+	return sr
+}
+
+// demotionStep maps measured evidence onto discrete tier penalties with
+// hysteresis: falling below 0.6 success costs one tier per step, climbing
+// back requires 0.9 — the deadband in between keeps flapping providers from
+// oscillating across the boundary.
+func (e *statEntry) demotionStep() int {
+	switch {
+	case e.sr < 0.30:
+		return 2
+	case e.sr < 0.60:
+		return 1
+	case e.sr > 0.90:
+		return 0
+	default:
+		return e.lastStep // deadband: keep the previous verdict
+	}
+}
+
+// Demotion returns the tier penalty measured evidence imposes on this
+// upstream, capped at maxEscape. Only penalizes — evidence never promotes an
+// upstream above its configured ceiling.
+func (s *upstreamStats) Demotion(name string, maxEscape int) int {
+	if maxEscape <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[name]
+	if !ok || e.n < 3 {
+		return 0 // insufficient evidence: stay innocent
+	}
+	step := e.demotionStep()
+	e.lastStep = step
+	if step > maxEscape {
+		step = maxEscape
+	}
+	return step
 }
 
 // Snapshot exports current scores for metrics and diagnostics.
