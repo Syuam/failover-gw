@@ -130,6 +130,48 @@ func (h *Health) Fail(name string, now time.Time) time.Duration {
 	return cooldown
 }
 
+// ExportHealth captures the failure states for persistence: name, fail count
+// and the remaining cooldown in milliseconds (0 = cooling expired, only the
+// escalating count survives).
+type HealthExport struct {
+	Name      string `json:"name"`
+	Fails     int    `json:"fails"`
+	CoolingMs int64  `json:"cooling_ms"`
+}
+
+// Export returns the current failure states for persistence.
+func (h *Health) Export(now time.Time) []HealthExport {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]HealthExport, 0, len(h.m))
+	for name, st := range h.m {
+		var ms int64
+		if now.Before(st.until) {
+			ms = st.until.Sub(now).Milliseconds()
+		}
+		out = append(out, HealthExport{Name: name, Fails: st.fails, CoolingMs: ms})
+	}
+	return out
+}
+
+// Import restores failure states. Stale cooldowns that already expired while
+// the gateway was down collapse to zero — the escalating fail count is the
+// durable part, since a recovered-after-restart upstream will be revalidated
+// by traffic anyway.
+func (h *Health) Import(items []HealthExport, now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, it := range items {
+		if it.Name == "" || it.Fails <= 0 {
+			continue
+		}
+		h.m[it.Name] = &healthState{
+			fails: it.Fails,
+			until: now.Add(time.Duration(it.CoolingMs) * time.Millisecond),
+		}
+	}
+}
+
 // Snapshot returns "upstream -> state" for /healthz style reporting.
 func (h *Health) Snapshot(now time.Time) map[string]string {
 	h.mu.Lock()

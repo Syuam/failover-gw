@@ -18,6 +18,10 @@ stall_timeout: 60s
 # Dynamic window scaling: prefill time grows with input size, so large
 # requests earn extra pre-output budget — base + tokens/1000 × window_per_1k,
 # capped at base + window_max_extra. Token count is estimated (chars/4).
+# Optional: persist cooldown/sticky/evidence state across restarts.
+# Memory stays authoritative; redis_url empty disables persistence entirely.
+# redis_url: "redis://127.0.0.1:6379/0"
+
 # Fast same-upstream retries for cheap transient failures only: pre-header
 # connection errors and fast 502/503/504 blips (never for silence, timeouts,
 # 4xx, or post-commit anything). fast_retry: max immediate retries per hop

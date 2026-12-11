@@ -87,6 +87,12 @@ type Config struct {
 	CooldownBase Duration `yaml:"cooldown_base"`
 	CooldownMax  Duration `yaml:"cooldown_max"`
 
+	// RedisURL enables optional state persistence: cooldowns, sticky sessions
+	// and measured evidence survive restarts. Memory stays authoritative —
+	// Redis is a cold snapshot store, flushed every few seconds and hydrated
+	// at startup. Empty disables persistence entirely (pure in-memory).
+	RedisURL string `yaml:"redis_url"`
+
 	// Session affinity: remember which upstream recently served a
 	// conversation so follow-ups return to it. Upstream prompt caches make
 	// sticky traffic dramatically cheaper, so a sticky home wins ties unless

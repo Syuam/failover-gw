@@ -171,6 +171,63 @@ func (s *stickyMap) isBetrayed(seed uint64, upstream string, now time.Time) bool
 	return ok && now.Before(exp)
 }
 
+// StickyExport captures one conversation's memory for persistence.
+type StickyExport struct {
+	Seed        uint64            `json:"seed"`
+	Upstream    string            `json:"upstream"`
+	HomeMs      int64             `json:"home_ms"`      // ms of home TTL remaining
+	BetrayedMs  map[string]int64  `json:"betrayed_ms"`  // upstream -> ms remaining
+}
+
+// Export returns all live conversation memories.
+func (s *stickyMap) Export(now time.Time) []StickyExport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]StickyExport, 0, len(s.m))
+	for seed, e := range s.m {
+		if now.After(e.expires) {
+			continue
+		}
+		x := StickyExport{
+			Seed:       seed,
+			Upstream:   e.upstream,
+			HomeMs:     e.expires.Sub(now).Milliseconds(),
+			BetrayedMs: map[string]int64{},
+		}
+		for up, exp := range e.betrayed {
+			if now.Before(exp) {
+				x.BetrayedMs[up] = exp.Sub(now).Milliseconds()
+			}
+		}
+		out = append(out, x)
+	}
+	return out
+}
+
+// Import restores conversation memories with their remaining lifetimes.
+func (s *stickyMap) Import(items []StickyExport, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range items {
+		if it.Seed == 0 || it.Upstream == "" {
+			continue
+		}
+		e := stickyEntry{
+			upstream: it.Upstream,
+			expires:  now.Add(time.Duration(it.HomeMs) * time.Millisecond),
+		}
+		if len(it.BetrayedMs) > 0 {
+			e.betrayed = map[string]time.Time{}
+			for up, ms := range it.BetrayedMs {
+				if ms > 0 {
+					e.betrayed[up] = now.Add(time.Duration(ms) * time.Millisecond)
+				}
+			}
+		}
+		s.m[it.Seed] = e
+	}
+}
+
 // sweep drops expired homes; called lazily on record.
 func (s *stickyMap) sweep(now time.Time) {
 	s.mu.Lock()

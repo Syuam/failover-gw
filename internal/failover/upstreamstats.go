@@ -162,6 +162,50 @@ func (s *upstreamStats) compositeScore(name string) float64 {
 // CompositeScore exports the measured composite score of one upstream.
 func (s *upstreamStats) CompositeScore(name string) float64 { return s.compositeScore(name) }
 
+// StatsExport captures one upstream's evidence for persistence.
+type StatsExport struct {
+	Name  string  `json:"name"`
+	SR    float64 `json:"sr"`
+	TTFT  float64 `json:"ttft"`
+	N     uint64  `json:"n"`
+	AgeMs int64   `json:"age_ms"` // ms since the last observation, for correct decay resume
+}
+
+// Export returns the evidence table for persistence.
+func (s *upstreamStats) Export(now time.Time) []StatsExport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]StatsExport, 0, len(s.m))
+	for name, e := range s.m {
+		var age int64
+		if !e.lastObs.IsZero() {
+			age = now.Sub(e.lastObs).Milliseconds()
+		}
+		out = append(out, StatsExport{Name: name, SR: e.sr, TTFT: e.ttft, N: e.n, AgeMs: age})
+	}
+	return out
+}
+
+// Import restores evidence. The age is re-applied so decay resumes seamlessly
+// — evidence that was already fading keeps fading rather than freezing at
+// snapshot time.
+func (s *upstreamStats) Import(items []StatsExport, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range items {
+		if it.Name == "" {
+			continue
+		}
+		s.m[it.Name] = &statEntry{
+			sr:      it.SR,
+			ttft:    it.TTFT,
+			n:       it.N,
+			alpha:   0.25,
+			lastObs: now.Add(-time.Duration(it.AgeMs) * time.Millisecond),
+		}
+	}
+}
+
 // Snapshot exports current scores for metrics and diagnostics.
 func (s *upstreamStats) Snapshot() map[string][2]float64 {
 	s.mu.Lock()

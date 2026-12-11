@@ -121,6 +121,26 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 
 func (e *Engine) Health() *Health { return e.health }
 
+// StateSnapshot bundles the three evidence stores for persistence.
+func (e *Engine) StateSnapshot() (health interface{}, sticky interface{}, stats interface{}) {
+	now := time.Now()
+	return e.health.Export(now), e.sticky.Export(now), e.stats.Export(now)
+}
+
+// RestoreState hydrates the evidence stores from a previous snapshot.
+func (e *Engine) RestoreState(health interface{}, sticky interface{}, stats interface{}) {
+	now := time.Now()
+	if h, ok := health.([]HealthExport); ok {
+		e.health.Import(h, now)
+	}
+	if s, ok := sticky.([]StickyExport); ok {
+		e.sticky.Import(s, now)
+	}
+	if s2, ok := stats.([]StatsExport); ok {
+		e.stats.Import(s2, now)
+	}
+}
+
 // ServeHTTP handles POST /v1/chat/completions.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.authorized(r) {

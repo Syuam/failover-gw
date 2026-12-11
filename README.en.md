@@ -131,6 +131,22 @@ could never earn the traffic it needs to clear its name — an explore/exploit
 deadlock; with decay, stale failures fade and recovering upstreams win
 traffic back on merit.
 
+## State persistence (optional)
+
+With `redis_url` set, cooldown state, sticky session memory and measured
+evidence are snapshotted into Redis every few seconds and hydrated back at
+startup — rolling deploys no longer mean a conservatively routed warm-up.
+Design boundaries:
+
+- **Memory stays authoritative**: the hot path never blocks on Redis; a Redis
+  outage just reverts to pure in-memory operation
+- **Single-instance semantics**: this is cold backup for the relay deployment
+  shape, not multi-instance sync — two gateways sharing one Redis merely
+  overwrite each other
+- **One reconnect retry** on transport failure, no further entanglement
+- Cooldown milliseconds degrade across the flush interval, but **fail counts
+  and success-rate evidence are durable** — and those drive routing
+
 ## Error hygiene
 
 Clients never see upstream errors verbatim. Two rules:
