@@ -83,6 +83,14 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		reg.WriteProm(w)
 	}))
 
+	mux.HandleFunc("GET /admin/api/series", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"series": eng.AdminSeries(360)})
+	})))
+	mux.HandleFunc("GET /admin/api/chain", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("req")
+		writeJSON(w, http.StatusOK, map[string]any{"chain": eng.AdminChain(id)})
+	})))
+
 	// key management CRUD
 	mux.HandleFunc("GET /admin/api/keys", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"keys": keyList(eng)})

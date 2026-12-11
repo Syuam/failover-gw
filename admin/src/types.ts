@@ -39,6 +39,7 @@ export interface HopEvent {
   status?: number
   elapsed_ms?: number
   detail?: string
+  req?: string
 }
 
 export interface APIKeyItem {
@@ -62,4 +63,15 @@ export interface KeyMatrixRow {
   key: string
   name: string
   upstreams: KeyUpstreamCell[]
+}
+
+export interface SeriesBucket {
+  at: string
+  requests: number
+  delivered: number
+  failed: number
+  avg_ms: number
+  p95_ms: number
+  per_upstream: Record<string, number>
+  sr_per_upstream?: Record<string, number>
 }

@@ -139,3 +139,41 @@ tr.leader td { background: #3fb95011; }
 .cell-sr { font-weight: 700; font-size: 14px; }
 .cell-star { color: #8b949e; margin-left: 2px; font-size: 11px; }
 .matrix-note { font-size: 12px; margin-top: 8px; }
+
+/* 图表 */
+.charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 1200px) { .charts-grid { grid-template-columns: 1fr; } }
+.chart-block { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
+.chart-title { font-size: 12.5px; color: #8b949e; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+.chart-title .legend { margin-left: auto; display: flex; gap: 8px; font-size: 11px; align-items: center; }
+.legend i { display: inline-block; width: 10px; height: 3px; margin-right: 4px; border-radius: 2px; vertical-align: middle; }
+.chart { display: block; width: 100%; height: auto; }
+.share-bar { display: flex; height: 30px; border-radius: 6px; overflow: hidden; }
+.share-seg {
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; color: #0d1117; font-weight: 700; min-width: 0; overflow: hidden;
+}
+
+/* 跳链瀑布 */
+.chain-overlay {
+  position: fixed; inset: 0; background: #010409cc; z-index: 100;
+  display: flex; align-items: center; justify-content: center;
+}
+.chain-panel {
+  background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+  width: 720px; max-width: 92vw; max-height: 80vh; overflow: auto; padding: 18px;
+}
+.chain-head { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.chain-head b { color: #58d6c9; }
+.chain-head .btn { margin-left: auto; }
+.chain-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.chain-label { width: 150px; font-size: 12px; color: #c9d1d9; flex-shrink: 0; text-align: right; }
+.chain-track { flex: 1; height: 16px; background: #0d1117; border-radius: 4px; position: relative; }
+.chain-bar { position: absolute; top: 2px; height: 12px; border-radius: 3px; }
+.chain-bar.ok { background: #3fb950; }
+.chain-bar.warn { background: #d29922; }
+.chain-bar.bad { background: #f85149; }
+.chain-ms { width: 60px; font-size: 11px; color: #8b949e; flex-shrink: 0; }
+.chain-scale { font-size: 11.5px; margin-top: 12px; text-align: center; }
+.ev-row.clickable { cursor: pointer; }
+.ev-row.clickable:hover { background: #1c2128; }

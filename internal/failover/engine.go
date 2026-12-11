@@ -106,6 +106,7 @@ type Engine struct {
 	store StateWriter
 	keys     *keyStore
 	keyStats *keyStats
+	ts       *tsSampler
 }
 
 // StateWriter is the minimal persistence surface the engine needs.
@@ -137,7 +138,8 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 		log = slog.Default()
 	}
 	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log, events: newEventLog(512),
-		keys: newKeyStore(), keyStats: newKeyStats(cfg.EvidenceHalfLife.D())}
+		keys: newKeyStore(), keyStats: newKeyStats(cfg.EvidenceHalfLife.D()),
+		ts: newTsSampler(10*time.Second, 360)}
 	return eng
 }
 
@@ -229,6 +231,43 @@ type StickyView struct {
 	Home     string   `json:"home"`
 	Betrayed []string `json:"betrayed,omitempty"`
 	HomeTTL  float64  `json:"home_ttl_seconds"`
+}
+
+// statsSnapshotMap returns current per-upstream success rates for sampling.
+func (e *Engine) statsSnapshotMap() map[string]float64 {
+	out := map[string]float64{}
+	for _, u := range e.cfg.Upstreams {
+		out[u.Name] = e.stats.SR(u.Name)
+	}
+	return out
+}
+
+// eventReqID derives a short correlation id for one request's event chain.
+func eventReqID(seed uint64, at time.Time) string {
+	h := seed ^ uint64(at.UnixNano())
+	const alpha = "0123456789abcdef"
+	var buf [8]byte
+	for i := 7; i >= 0; i-- {
+		buf[i] = alpha[h&0xf]
+		h >>= 4
+	}
+	return string(buf[:])
+}
+
+// AdminSeries returns the rolling time series for charts.
+func (e *Engine) AdminSeries(max int) []TimeSeriesBucket {
+	return e.ts.series(max)
+}
+
+// AdminChain reconstructs one request's hop chain by correlation id.
+func (e *Engine) AdminChain(reqID string) []Event {
+	out := []Event{}
+	for _, ev := range e.Events().Recent(512) {
+		if ev.Req == reqID {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 // AdminSticky lists live sticky memories.
@@ -397,6 +436,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	order := e.plan(targets, seed, time.Now(), callerID)
 
 	start := time.Now()
+	reqID := eventReqID(seed, start)
 	var lastErr error
 	lastStatus := 0
 	attempts := 0
@@ -430,6 +470,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.events.add(Event{
 			At: time.Now(), Kind: "hop_end", Upstream: cand.up.Name, Model: cand.target.Model,
 			Outcome: outcome.String(), Status: status, Elapsed: float64(elapsed.Milliseconds()),
+			Req: reqID,
 		})
 		// measurement-driven ordering evidence: delivered hops count as
 		// success with their time-to-first-byte; judged failures count as
@@ -520,7 +561,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			now := time.Now()
 			cooldown := e.health.Fail(cand.up.Name, now)
 			e.events.add(Event{At: now, Kind: "cooling", Upstream: cand.up.Name,
-				Detail: cooldown.String(), Elapsed: float64(elapsed.Milliseconds())})
+				Detail: cooldown.String(), Elapsed: float64(elapsed.Milliseconds()), Req: reqID})
 			if e.store != nil {
 				e.store.WriteHealthFail(cand.up.Name, 0, now.Add(cooldown), e.failTTL())
 			}
@@ -552,7 +593,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch outcome {
 		case outcomeDelivered:
 			e.events.add(Event{At: time.Now(), Kind: "delivered", Upstream: cand.up.Name,
-				Model: meta.Model, Elapsed: float64(time.Since(start).Milliseconds())})
+				Model: meta.Model, Elapsed: float64(time.Since(start).Milliseconds()), Req: reqID})
+			e.ts.observe(time.Now(), cand.up.Name, true, float64(time.Since(start).Milliseconds()), e.statsSnapshotMap())
 			if e.cfg.StickyTTL.D() > 0 {
 				e.sticky.record(seed, cand.up.Name, time.Now())
 				if e.store != nil {
@@ -572,7 +614,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	e.metrics.Inc("failover_requests_total", "Requests by result",
 		"model", meta.Model, "result", "failed")
 	e.events.add(Event{At: time.Now(), Kind: "request_failed", Model: meta.Model,
-		Status: 502, Detail: "all upstreams exhausted"})
+		Status: 502, Detail: "all upstreams exhausted", Req: reqID})
+	e.ts.observe(time.Now(), "", false, 0, e.statsSnapshotMap())
 	if lastErr != nil {
 		e.log.Error("order failed", "model", meta.Model, "elapsed", time.Since(start), "err", lastErr)
 	}

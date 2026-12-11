@@ -13,9 +13,10 @@ interface Props {
   onTogglePause: () => void
   onClear: () => void
   live: boolean
+  onOpenChain?: (reqId: string) => void
 }
 
-export default function EventStream({ events, paused, onTogglePause, onClear, live }: Props) {
+export default function EventStream({ events, paused, onTogglePause, onClear, live, onOpenChain }: Props) {
   return (
     <section>
       <h2>
@@ -28,7 +29,7 @@ export default function EventStream({ events, paused, onTogglePause, onClear, li
       <div className="events">
         {events.length === 0 && <div className="empty">暂无事件</div>}
         {events.map((ev, i) => (
-          <div className="ev-row" key={i}>
+          <div className="ev-row clickable" key={i} onClick={() => ev.req && onOpenChain?.(ev.req)} title={ev.req ? '点击查看该请求的跳链回放' : ''}>
             <span className="ev-time">{new Date(ev.at).toLocaleTimeString('zh-CN', { hour12: false })}</span>
             <span className={kindClass[ev.kind] || 'badge dim'}>{ev.kind}</span>
             <span className="ev-up">{ev.upstream || '—'}</span>

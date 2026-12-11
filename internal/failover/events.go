@@ -16,6 +16,7 @@ type Event struct {
 	Status   int       `json:"status,omitempty"`
 	Elapsed  float64   `json:"elapsed_ms,omitempty"`
 	Detail   string    `json:"detail,omitempty"`
+	Req      string    `json:"req,omitempty"` // correlation id linking one request's hop chain
 }
 
 // eventLog is a small ring buffer of recent events. It is deliberately

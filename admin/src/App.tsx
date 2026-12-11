@@ -6,9 +6,11 @@ import EventStream from './components/EventStream'
 import StickyTable from './components/StickyTable'
 import KeysPanel from './components/KeysPanel'
 import MatrixPanel from './components/MatrixPanel'
-import { loadConn, saveConn, fetchUpstreams, fetchModels, fetchSticky, fetchKeys, fetchMatrix, type ConnConfig } from './api'
+import { VolumeChart, LatencyChart, SRChart, TrafficShare } from './components/Charts'
+import ChainView from './components/ChainView'
+import { loadConn, saveConn, fetchUpstreams, fetchModels, fetchSticky, fetchKeys, fetchMatrix, fetchSeries, fetchChain, type ConnConfig } from './api'
 import { streamEvents, type SSEHandle } from './sse'
-import type { Upstream, ModelRoute, StickySession, HopEvent, APIKeyItem, KeyMatrixRow } from './types'
+import type { Upstream, ModelRoute, StickySession, HopEvent, APIKeyItem, KeyMatrixRow, SeriesBucket } from './types'
 
 const MAX_EVENTS = 300
 
@@ -20,6 +22,8 @@ export default function App() {
   const [sticky, setSticky] = useState<StickySession[]>([])
   const [keys, setKeys] = useState<APIKeyItem[]>([])
   const [matrix, setMatrix] = useState<KeyMatrixRow[]>([])
+  const [series, setSeries] = useState<SeriesBucket[]>([])
+  const [chain, setChain] = useState<HopEvent[]>([])
   const [events, setEvents] = useState<HopEvent[]>([])
   const [paused, setPaused] = useState(false)
   const [sseLive, setSseLive] = useState(false)
@@ -37,14 +41,15 @@ export default function App() {
       return
     }
     try {
-      const [u, m, s, k, mx] = await Promise.all([
-        fetchUpstreams(c), fetchModels(c), fetchSticky(c), fetchKeys(c), fetchMatrix(c),
+      const [u, m, s, k, mx, sr] = await Promise.all([
+        fetchUpstreams(c), fetchModels(c), fetchSticky(c), fetchKeys(c), fetchMatrix(c), fetchSeries(c),
       ])
       setUpstreams(u.upstreams || [])
       setModels(m.models || [])
       setSticky(s.sticky || [])
       setKeys((k.keys || []).map((x) => ({ ...x, bindings: x.bindings || [] })))
       setMatrix(mx.matrix || [])
+      setSeries(sr.series || [])
       setOnline(true)
     } catch {
       setOnline(false)
@@ -100,6 +105,15 @@ export default function App() {
       )}
       {!conn.key && <div className="alert">请输入 master key 连接网关</div>}
       <UpstreamCards items={upstreams} />
+      <section>
+        <h2>流量与质量曲线</h2>
+        <div className="charts-grid">
+          <VolumeChart series={series} />
+          <LatencyChart series={series} />
+          <SRChart series={series} upstreamNames={upstreams.map((u) => u.name)} />
+          <TrafficShare series={series} upstreamNames={upstreams.map((u) => u.name)} />
+        </div>
+      </section>
       <KeysPanel conn={conn} keys={keys} upstreams={upstreams} onChanged={poll} />
       <MatrixPanel rows={matrix} />
       <div className="grid2">
@@ -112,7 +126,14 @@ export default function App() {
         onTogglePause={() => setPaused(!paused)}
         onClear={() => setEvents([])}
         live={sseLive}
+        onOpenChain={async (id) => {
+          try {
+            const d = await fetchChain(connRef.current, id)
+            setChain(d.chain || [])
+          } catch { /* ignore */ }
+        }}
       />
+      {chain.length > 0 && <ChainView chain={chain} onClose={() => setChain([])} />}
     </div>
   )
 }
