@@ -78,6 +78,15 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"my-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
+## Measured tie-ordering
+
+Configured priority is a cost/quality tier and is **never crossed**; inside one
+tier, candidates are ordered by measured evidence: each upstream's delivery
+success rate (EWMA) and time to first byte are continuously recorded, so a
+chronically silent upstream yields tie leadership to a stable one and users
+stop paying window tax for static blind spots. Observable via
+`failover_upstream_success_rate` / `failover_upstream_ttft_seconds` gauges.
+
 ## Endpoints
 
 | Method | Path | Purpose |
