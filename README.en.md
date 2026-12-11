@@ -103,6 +103,19 @@ a severely degraded home loses even its own threads — cache savings are not
 worth dying for. Speed differences never break affinity: a slower home beats
 a fast stranger.
 
+**Migration is a one-way ticket**: an upstream that failed this conversation
+earns a betrayal mark — even after it recovers and retakes the fleet-wide
+lead, this thread never returns, because moving back costs a second cache
+rebuild. New conversations carry no such history and route freely. Marks are
+thread-scoped and always yield to the floor rule — when every candidate is
+marked they are ignored: grudges must never cause an outage.
+
+**Evidence has a half-life** (`evidence_half_life`, default 10m): measured
+scores decay toward a neutral prior. Without decay a suppressed upstream
+could never earn the traffic it needs to clear its name — an explore/exploit
+deadlock; with decay, stale failures fade and recovering upstreams win
+traffic back on merit.
+
 ## Measured tie-ordering
 
 Configured priority is a cost/quality tier and is **never crossed**; inside one

@@ -482,7 +482,7 @@ func TestWeightedPriorityOrdering(t *testing.T) {
 		return cfg
 	}
 	seedStats := func(eng *Engine) {
-		eng.stats = newUpstreamStats()
+		eng.stats = newUpstreamStats(time.Minute)
 		for i := 0; i < 6; i++ {
 			eng.stats.Observe("a", false, 0) // sr ≈ 0.18
 		}
@@ -600,5 +600,108 @@ func TestStickyHomeLostWhenCooling(t *testing.T) {
 	order := eng.plan(cfg.Targets("m"), seed, time.Now())
 	if order[0].up.Name != "b" {
 		t.Fatalf("cooling home must lose sticky preference, got %q first", order[0].up.Name)
+	}
+}
+
+
+func TestBetrayalMigrationIsOneWay(t *testing.T) {
+	// the operator's scenario: thread on a, a dies mid-thread, failover to b,
+	// a recovers — the thread must NOT move back to a (second cache cost),
+	// while NEW conversations freely use a again.
+	var aCalls, bCalls atomic.Int32
+	var aDown atomic.Bool
+	aFlaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		if aDown.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a-ok\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer aFlaky.Close()
+	b := sseUpstream(t, &bCalls, "b-ok")
+	defer b.Close()
+
+	cfg := testConfig(t, aFlaky.URL, b.URL, time.Second, time.Second)
+	cfg.StickyTTL = config.Duration(5 * time.Minute)
+	eng := newTestEngine(t, cfg)
+
+	thread := func(followup string) string {
+		return `{"model":"m","stream":true,"messages":[{"role":"user","content":"our thread opening"},{"role":"assistant","content":"x"},{"role":"user","content":"` + followup + `"}]}`
+	}
+	fire := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// phase 1: a healthy — thread lands on a
+	rec := fire(thread("first"))
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "a" {
+		t.Fatalf("setup: thread should land on a first, got %s", got)
+	}
+	// phase 2: a goes down mid-thread — failover to b, betrayal mark on a
+	aDown.Store(true)
+	rec = fire(thread("second"))
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("failover should land on b, got %s", got)
+	}
+	// phase 3: a recovers — but the migrated thread must stay on b
+	aDown.Store(false)
+	time.Sleep(120 * time.Millisecond) // let cooldown lapse so a IS a candidate again
+	rec = fire(thread("third"))
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("recovered a must not pull the migrated thread back, got %s", got)
+	}
+	// phase 4: brand-new conversations have no betrayal memory and use a freely
+	other := `{"model":"m","stream":true,"messages":[{"role":"user","content":"brand new chat"}]}`
+	rec = fire(other)
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "a" {
+		t.Fatalf("new conversations should use recovered a normally, got %s", got)
+	}
+}
+
+func TestBetrayalIgnoredWhenNoInnocentLeft(t *testing.T) {
+	var aCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "only-a")
+	defer a.Close()
+	cfg := &config.Config{
+		Window:          config.Duration(time.Second),
+		NonStreamWindow: config.Duration(time.Second),
+		OrderTimeout:    config.Duration(10 * time.Second),
+		CooldownBase:    config.Duration(50 * time.Millisecond),
+		CooldownMax:     config.Duration(100 * time.Millisecond),
+		StickyTTL:       config.Duration(5 * time.Minute),
+		Upstreams:       []config.Upstream{{Name: "a", Kind: "openai", BaseURL: a.URL}},
+		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "x", Priority: 5}}},
+	}
+	eng := newTestEngine(t, cfg)
+	seed := sessionSeed([]byte(`{"messages":[{"role":"user","content":"t"}]}`))
+	eng.sticky.betray(seed, "a", time.Now())
+	order := eng.plan(cfg.Targets("m"), seed, time.Now())
+	if len(order) == 0 || order[0].up.Name != "a" {
+		t.Fatalf("betrayal marks must never cause an outage: a must still serve")
+	}
+}
+
+func TestForgiveOnVoluntaryReturn(t *testing.T) {
+	var aCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "a-ok")
+	defer a.Close()
+	cfg := testConfig(t, a.URL, a.URL, time.Second, time.Second)
+	cfg.StickyTTL = config.Duration(5 * time.Minute)
+	eng := newTestEngine(t, cfg)
+	seed := uint64(42)
+	eng.sticky.betray(seed, "a", time.Now())
+	if !eng.sticky.isBetrayed(seed, "a", time.Now()) {
+		t.Fatal("betrayal should be recorded")
+	}
+	eng.sticky.forgive(seed, "a")
+	if eng.sticky.isBetrayed(seed, "a", time.Now()) {
+		t.Fatal("forgiveness should clear the betrayal")
 	}
 }

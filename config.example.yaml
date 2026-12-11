@@ -28,6 +28,11 @@ sticky_margin: 0.2
 # come first. 0 restores strict static priority.
 priority_weight: 2
 
+# Evidence decay: measured success rates relax toward a neutral prior with
+# this half-life, so a once-bad upstream can win traffic back after recovery
+# instead of being starved forever by its own history.
+evidence_half_life: 10m
+
 cooldown_base: 30s
 cooldown_max: 2m
 

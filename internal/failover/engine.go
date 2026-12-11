@@ -109,7 +109,7 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
+	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
 }
 
 func (e *Engine) Health() *Health { return e.health }
@@ -160,6 +160,17 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if remaining <= 0 {
 			break
 		}
+		// lazy singleflight arbitration at hop time: at most one in-flight
+		// hop may revalidate a failure-tainted upstream. Losing the race means
+		// another request is already paying the validation cost — move on and
+		// let the slot holder deliver the verdict. Clean upstreams pass
+		// through without any acquisition, so ordinary traffic never
+		// serializes. Fail-open probes skip arbitration by design.
+		if !cand.probe && !e.health.TryProbe(cand.up.Name, time.Now()) {
+			e.log.Info("revalidation slot held by another request, skipping",
+				"upstream", cand.up.Name)
+			continue
+		}
 		budget := min(e.windowFor(cand, meta.Stream), remaining)
 		attempts++
 		hopStart := time.Now()
@@ -180,14 +191,19 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.stats.Observe(cand.up.Name, false, 0)
 			}
 		}
-		e.metrics.SetGauge("failover_upstream_success_rate", "EWMA delivery success rate per upstream",
-			func() float64 { sr, _ := e.stats.score(cand.up.Name); return sr }(), "upstream", cand.up.Name)
-		e.metrics.SetGauge("failover_upstream_composite_score", "Composite measured score per upstream",
-			e.stats.CompositeScore(cand.up.Name), "upstream", cand.up.Name)
+		// refresh evidence gauges for EVERY upstream on each hop — a suppressed
+		// upstream has no hops of its own, and per-hop-only refresh would freeze
+		// its decaying score at the last observed value forever
+		for _, u := range e.cfg.Upstreams {
+			e.metrics.SetGauge("failover_upstream_success_rate", "EWMA delivery success rate per upstream",
+				e.stats.SR(u.Name), "upstream", u.Name)
+			e.metrics.SetGauge("failover_upstream_composite_score", "Composite measured score per upstream",
+				e.stats.CompositeScore(u.Name), "upstream", u.Name)
+		}
 		e.metrics.SetGauge("failover_upstream_effective_rank", "priority + weight*success-rate used for ordering",
 			float64(cand.target.Priority)+e.cfg.PriorityWeight*e.stats.SR(cand.up.Name), "upstream", cand.up.Name)
-		if sr, ttft := e.stats.score(cand.up.Name); outcome == outcomeDelivered {
-			_ = sr
+		if outcome == outcomeDelivered {
+			_, ttft := e.stats.scoreAt(cand.up.Name, time.Now())
 			e.metrics.SetGauge("failover_upstream_ttft_seconds", "EWMA seconds to first effective byte",
 				ttft, "upstream", cand.up.Name)
 		}
@@ -238,6 +254,17 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"outcome", outcome.String(), "status", status,
 				"elapsed", elapsed.Round(time.Millisecond),
 				"cooldown", cooldown, "err", err)
+		}
+
+		// betrayal bookkeeping: a hop that failed THIS conversation mid-flight
+		// earns a never-return mark for the thread; surviving hops later in the
+		// same order prove the migration happened.
+		if seed != 0 && outcome != outcomeDelivered && outcome != outcomeClientGone &&
+			!requestFault(status) && status != http.StatusTooManyRequests {
+			e.sticky.betray(seed, cand.up.Name, time.Now())
+		}
+		if outcome == outcomeDelivered {
+			e.sticky.forgive(seed, cand.up.Name)
 		}
 
 		switch outcome {
@@ -347,8 +374,33 @@ func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time) []can
 		}
 		return e.stats.betterThan(order[i].up.Name, order[j].up.Name)
 	})
+	order = e.filterBetrayed(order, seed, now)
 	order = e.applySticky(order, seed, now)
 	return order
+}
+
+// filterBetrayed removes upstreams that betrayed this conversation, as long
+// as at least one innocent candidate remains. When every candidate is
+// tainted the thread has nowhere else to go and the marks are ignored —
+// a betrayal list must never cause an outage.
+func (e *Engine) filterBetrayed(order []candidate, seed uint64, now time.Time) []candidate {
+	if seed == 0 || e.cfg.StickyTTL.D() <= 0 || len(order) < 2 {
+		return order
+	}
+	betrayed := e.sticky.betrayedSet(seed, now)
+	if len(betrayed) == 0 {
+		return order
+	}
+	out := make([]candidate, 0, len(order))
+	for _, c := range order {
+		if !betrayed[c.up.Name] {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return order // nowhere innocent left: ignore the marks
+	}
+	return out
 }
 
 // applySticky floats the conversation's remembered home upstream to the front

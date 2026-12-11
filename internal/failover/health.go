@@ -38,16 +38,16 @@ func NewHealth(base, max, probeTTL time.Duration) *Health {
 	return &Health{base: base, max: max, probeTTL: probeTTL, m: map[string]*healthState{}}
 }
 
-// Admit reports whether the upstream may be tried now. cooling is true when
-// the upstream is inside its cooldown window; the caller may still probe it
-// once when every candidate is cooling.
+// Admit reports — WITHOUT acquiring anything — whether the upstream may be
+// tried now. cooling is true when the upstream is inside its cooldown window
+// or when its revalidation slot is already taken; in both cases the caller
+// may still probe it once when every candidate is cooling.
 //
-// When a cooldown has just expired, only the first caller is admitted — it
-// becomes the single revalidation probe and the state is marked probing.
-// Concurrent callers see the upstream as still cooling until the probe
-// outcome lands (Success, Fail or EndProbe), so a still-dead upstream costs
-// one probe instead of one full-window stall per concurrent request. A probe
-// whose outcome never arrives (e.g. panics) is forgotten after probeTTL.
+// The singleflight slot itself is acquired lazily with TryProbe at the moment
+// the hop actually runs. Splitting consultation from acquisition matters
+// because plan-time filtering (sticky betrayal lists) can drop a candidate
+// after consultation: a slot acquired-but-never-run would leak and pin the
+// upstream in permanent revalidation.
 func (h *Health) Admit(name string, now time.Time) (ok, cooling bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -58,13 +58,36 @@ func (h *Health) Admit(name string, now time.Time) (ok, cooling bool) {
 	if now.Before(st.until) {
 		return false, true
 	}
-	// cooldown expired: singleflight revalidation
+	// cooldown expired: admissible, but only one concurrent revalidation
 	if st.probing && now.Before(st.probeSince.Add(h.probeTTL)) {
-		return false, true
+		return true, true
+	}
+	return true, false
+}
+
+// TryProbe arbitrates the singleflight revalidation slot at hop time.
+//
+// It only gates upstreams that have a failure record — for those, at most one
+// in-flight hop may revalidate at a time. Upstreams with a clean record (nil
+// state, the common case) always pass without acquisition: the slot exists to
+// protect recovering upstreams from thundering herds, never to serialize
+// ordinary healthy traffic.
+func (h *Health) TryProbe(name string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	st := h.m[name]
+	if st == nil {
+		return true // no failure history: unrestricted
+	}
+	if now.Before(st.until) {
+		return true // still cooling: no slot semantics, the plan skips it anyway
+	}
+	if st.probing && now.Before(st.probeSince.Add(h.probeTTL)) {
+		return false
 	}
 	st.probing = true
 	st.probeSince = now
-	return true, false
+	return true
 }
 
 // EndProbe clears the singleflight probe mark without judging the upstream,

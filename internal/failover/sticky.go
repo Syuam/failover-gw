@@ -20,6 +20,12 @@ type stickyMap struct {
 type stickyEntry struct {
 	upstream string
 	expires  time.Time
+	// betrayed lists upstreams that failed THIS conversation. Migration is
+	// a one-way ticket: moving back would cost a second cache rebuild, so a
+	// betrayed upstream is never volunteered to this thread again — even if
+	// it recovers and retakes the fleet-wide leadership. New conversations
+	// are unaffected: they never paid the migration cost.
+	betrayed map[string]time.Time
 }
 
 func newStickyMap(ttl time.Duration) *stickyMap {
@@ -84,6 +90,26 @@ func (s *stickyMap) home(seed uint64, now time.Time) string {
 	return e.upstream
 }
 
+// betrayedSet returns the live betrayal marks of this conversation.
+func (s *stickyMap) betrayedSet(seed uint64, now time.Time) map[string]bool {
+	out := map[string]bool{}
+	if seed == 0 {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[seed]
+	if !ok {
+		return out
+	}
+	for up, exp := range e.betrayed {
+		if now.Before(exp) {
+			out[up] = true
+		}
+	}
+	return out
+}
+
 // record notes that upstream delivered for this conversation.
 func (s *stickyMap) record(seed uint64, upstream string, now time.Time) {
 	if seed == 0 || upstream == "" {
@@ -92,6 +118,57 @@ func (s *stickyMap) record(seed uint64, upstream string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[seed] = stickyEntry{upstream: upstream, expires: now.Add(s.ttl)}
+}
+
+// betray marks that upstream failed this conversation mid-thread. The mark
+// lives as long as the home memory itself: while the thread is active the
+// betrayal is remembered.
+func (s *stickyMap) betray(seed uint64, upstream string, now time.Time) {
+	if seed == 0 || upstream == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[seed]
+	if !ok {
+		e = stickyEntry{expires: now.Add(s.ttl)}
+	}
+	if e.betrayed == nil {
+		e.betrayed = map[string]time.Time{}
+	}
+	e.betrayed[upstream] = now.Add(s.ttl)
+	s.m[seed] = e
+}
+
+// forgive clears the betrayal mark — used when the thread voluntarily lands
+// on the upstream again (meaning the migration back already happened and
+// the cache cost is paid, so the mark no longer protects anything).
+func (s *stickyMap) forgive(seed uint64, upstream string) {
+	if seed == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.m[seed]; ok && e.betrayed != nil {
+		delete(e.betrayed, upstream)
+		s.m[seed] = e
+	}
+}
+
+// isBetrayed reports whether this conversation has a live betrayal mark
+// against the upstream.
+func (s *stickyMap) isBetrayed(seed uint64, upstream string, now time.Time) bool {
+	if seed == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.m[seed]
+	if !ok || e.betrayed == nil {
+		return false
+	}
+	exp, ok := e.betrayed[upstream]
+	return ok && now.Before(exp)
 }
 
 // sweep drops expired homes; called lazily on record.

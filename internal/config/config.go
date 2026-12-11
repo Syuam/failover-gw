@@ -105,6 +105,13 @@ type Config struct {
 	// static priority.
 	PriorityWeight float64 `yaml:"priority_weight"`
 
+	// EvidenceHalfLife controls how fast measured evidence decays toward the
+	// neutral prior. Without decay a suppressed upstream could never recover:
+	// the weighting starves it of traffic, and starved of traffic it can never
+	// update its evidence — an explore/exploit deadlock. Decay reopens the
+	// door: old failures fade, recovering upstreams win traffic back on merit.
+	EvidenceHalfLife Duration `yaml:"evidence_half_life"`
+
 	Upstreams []Upstream          `yaml:"upstreams"`
 	Models    map[string][]Target `yaml:"models"`
 }
@@ -120,6 +127,7 @@ const (
 	DefaultStickyTTL       = 30 * time.Minute
 	DefaultStickyMargin    = 0.15
 	DefaultPriorityWeight  = 2.0
+	DefaultEvidenceHalfLife = 10 * time.Minute
 )
 
 // Load reads path, expands ${ENV} references, applies defaults and validates.
@@ -160,6 +168,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StickyMargin <= 0 {
 		c.StickyMargin = DefaultStickyMargin
+	}
+	if c.EvidenceHalfLife <= 0 {
+		c.EvidenceHalfLife = Duration(DefaultEvidenceHalfLife)
 	}
 	if c.PriorityWeight <= 0 {
 		// explicit zero means strict static priority; negative is nonsense

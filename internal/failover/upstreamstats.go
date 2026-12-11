@@ -1,31 +1,41 @@
 package failover
 
-import "sync"
+import (
+	"math"
+	"sync"
+	"time"
+)
 
-// upstreamStats is the measurement-driven view of each upstream: an EWMA of
-// delivery success rate and of time to first effective byte. Unlike the
-// cooldown breaker — which reacts to the latest failure — these scores carry
-// long-memory evidence: an upstream that silently dies on a third of its
-// hops is objectively worse than a stable one, and candidates with equal
-// configured priority should be ordered by that evidence instead of blind
-// static weight.
-//
-// Scores never cross priority tiers: priority is an operator decision about
-// cost and quality, measurement only breaks ties inside a tier.
+// statPrior is the neutral evidence point decay relaxes toward: mostly
+// innocent. It must sit below a proven-perfect record (1.0) so sustained
+// health keeps its edge, yet high enough that a single old failure does not
+// starve an upstream forever once the evidence has decayed.
+const statPrior = 0.85
+
+// upstreamStats is the measurement-driven view of each upstream: a EWMA of
+// delivery success rate and of time to first effective byte, both decaying
+// toward neutrality with a configurable half-life. The decay is what makes
+// recovery possible at all — the weighted ordering would otherwise starve a
+// once-bad upstream of the very traffic it needs to prove its recovery.
 type upstreamStats struct {
-	mu sync.Mutex
-	m  map[string]*statEntry
+	mu       sync.Mutex
+	m        map[string]*statEntry
+	halfLife time.Duration
 }
 
 type statEntry struct {
-	sr       float64 // EWMA success rate, 0..1; starts optimistic at 1
-	ttft     float64 // EWMA seconds to first effective byte; 0 = unknown
-	n        uint64  // observations behind sr
-	alpha    float64
+	sr       float64   // EWMA success rate, prior-decayed
+	ttft     float64   // EWMA seconds to first effective byte; 0 = unknown
+	n        uint64    // observations behind sr
+	alpha    float64   // per-observation blend factor
+	lastObs  time.Time // last observation timestamp, drives decay
 }
 
-func newUpstreamStats() *upstreamStats {
-	return &upstreamStats{m: map[string]*statEntry{}}
+func newUpstreamStats(halfLife time.Duration) *upstreamStats {
+	if halfLife <= 0 {
+		halfLife = 10 * time.Minute
+	}
+	return &upstreamStats{m: map[string]*statEntry{}, halfLife: halfLife}
 }
 
 func (s *upstreamStats) entry(name string) *statEntry {
@@ -37,13 +47,36 @@ func (s *upstreamStats) entry(name string) *statEntry {
 	return e
 }
 
-// Observe records one judged hop outcome. success means visible content was
-// delivered; ttftSeconds is the hop duration when meaningful (success only —
-// a failure's duration says more about the window than about the upstream).
-func (s *upstreamStats) Observe(name string, success bool, ttftSeconds float64) {
+// decay relaxes an entry toward the neutral prior as time passes without
+// fresh evidence. Write-side application mutates the entry and re-bases the
+// decay clock; read paths use decayedValue instead so that observation can
+// never perturb the evidence itself.
+func (s *upstreamStats) decay(e *statEntry, now time.Time) {
+	e.sr = s.decayedValue(e, now)
+	e.lastObs = now
+}
+
+// decayedValue computes what sr looks like at time now WITHOUT mutating the
+// entry. Read paths must use this: a read that reset the decay clock would
+// freeze evidence whenever it is observed more often than the half-life.
+func (s *upstreamStats) decayedValue(e *statEntry, now time.Time) float64 {
+	if e.lastObs.IsZero() {
+		return e.sr
+	}
+	dt := now.Sub(e.lastObs).Seconds()
+	if dt <= 0 {
+		return e.sr
+	}
+	k := math.Pow(0.5, dt/s.halfLife.Seconds())
+	return statPrior + (e.sr-statPrior)*k
+}
+
+// observeAt records one judged hop outcome at time now.
+func (s *upstreamStats) observeAt(name string, success bool, ttftSeconds float64, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e := s.entry(name)
+	s.decay(e, now)
 	if success {
 		e.sr = e.sr*(1-e.alpha) + e.alpha
 	} else {
@@ -59,23 +92,34 @@ func (s *upstreamStats) Observe(name string, success bool, ttftSeconds float64) 
 	}
 }
 
-// score returns success rate and mean ttft for ordering; ttft 0 means no data.
-func (s *upstreamStats) score(name string) (sr, ttft float64) {
+// Observe records a judged hop outcome using the current time.
+func (s *upstreamStats) Observe(name string, success bool, ttftSeconds float64) {
+	s.observeAt(name, success, ttftSeconds, time.Now())
+}
+
+// scoreAt returns success rate and mean ttft for ordering at time now.
+func (s *upstreamStats) scoreAt(name string, now time.Time) (sr, ttft float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.m[name]
 	if !ok {
 		return 1, 0
 	}
-	return e.sr, e.ttft
+	return s.decayedValue(e, now), e.ttft
+}
+
+// SR exports the measured success rate of one upstream.
+func (s *upstreamStats) SR(name string) float64 {
+	sr, _ := s.scoreAt(name, time.Now())
+	return sr
 }
 
 // betterThan reports whether upstream a should be tried before b on measured
 // evidence. Success rate dominates; within noise the faster first byte wins.
 func (s *upstreamStats) betterThan(a, b string) bool {
-	sra, ta := s.score(a)
-	srb, tb := s.score(b)
-	// 5% deadband avoids flip-flopping on statistically identical providers
+	now := time.Now()
+	sra, ta := s.scoreAt(a, now)
+	srb, tb := s.scoreAt(b, now)
 	if sra > srb+0.05 {
 		return true
 	}
@@ -90,31 +134,23 @@ func (s *upstreamStats) betterThan(a, b string) bool {
 			return false
 		}
 	}
-	// unknown tie: stable ordering by name keeps plans deterministic
 	return a < b
 }
 
 // compositeScore folds reliability and speed into one 0..1-ish figure.
-// Success rate dominates quadratically — a provider dying on a third of its
-// hops must score far below a flawless slow one; latency only breaks roughly
-// equal reliability, scaled against the fastest known first byte.
 func (s *upstreamStats) compositeScore(name string) float64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.m[name]
-	if !ok {
-		return 1.0 // no evidence: innocent until measured guilty
-	}
-	sr := e.sr
+	sr, ttft := s.scoreAt(name, time.Now())
 	score := sr * sr
-	if e.ttft > 0 {
-		fastest := e.ttft
+	if ttft > 0 {
+		s.mu.Lock()
+		fastest := ttft
 		for _, o := range s.m {
 			if o.ttft > 0 && o.ttft < fastest {
 				fastest = o.ttft
 			}
 		}
-		ratio := fastest / e.ttft
+		s.mu.Unlock()
+		ratio := fastest / ttft
 		if ratio > 1 {
 			ratio = 1
 		}
@@ -126,20 +162,14 @@ func (s *upstreamStats) compositeScore(name string) float64 {
 // CompositeScore exports the measured composite score of one upstream.
 func (s *upstreamStats) CompositeScore(name string) float64 { return s.compositeScore(name) }
 
-// SR exports the measured EWMA success rate of one upstream.
-func (s *upstreamStats) SR(name string) float64 {
-	sr, _ := s.score(name)
-	return sr
-}
-
-
 // Snapshot exports current scores for metrics and diagnostics.
 func (s *upstreamStats) Snapshot() map[string][2]float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	out := make(map[string][2]float64, len(s.m))
 	for k, e := range s.m {
-		out[k] = [2]float64{e.sr, e.ttft}
+		out[k] = [2]float64{s.decayedValue(e, now), e.ttft}
 	}
 	return out
 }
