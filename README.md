@@ -66,7 +66,7 @@ See `config.example.yaml`. `${ENV}` references are expanded.
 | `nonstream_window` | `180s` | Non-stream pre-output window per hop |
 | `order_timeout` | `360s` | Whole-request budget |
 | `cooldown_base` / `cooldown_max` | `30s` / `2m` | Failure backoff bounds |
-| `upstreams[]` | — | `name`, `kind` (`openai` for now), `base_url`, `api_key`, `headers` |
+| `upstreams[]` | — | `name`, `kind` (`openai` or `anthropic`), `base_url` (includes `/v1`), `api_key`, `headers` |
 | `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |
 
 ## Deploy
@@ -99,7 +99,10 @@ failover_hop_duration_seconds_count{upstream}
 
 ## Status
 
-- MVP: OpenAI-compatible upstreams, chat completions, stream + non-stream.
+- OpenAI-compatible upstreams: full support (stream + non-stream).
+- Anthropic upstreams: text-only conversion (OpenAI in, Messages out, OpenAI
+  SSE back). Requests carrying tools, tool_calls, `tool` messages or images are
+  rejected with 400 until the full converter lands.
 - `-version` prints the build; `-check` validates a config and exits.
 - Planned: Anthropic and Gemini native upstreams, multi-key pools, config hot
   reload, admin API, per-model window overrides.

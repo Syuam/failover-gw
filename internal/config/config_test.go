@@ -59,7 +59,7 @@ func TestLoadValidation(t *testing.T) {
 		{"no upstreams", "models:\n  m:\n    - {upstream: a, model: m}\n"},
 		{"duplicate upstream", "upstreams:\n  - {name: a, base_url: https://a}\n  - {name: a, base_url: https://b}\nmodels:\n  m:\n    - {upstream: a, model: m}\n"},
 		{"unknown target", "upstreams:\n  - {name: a, base_url: https://a}\nmodels:\n  m:\n    - {upstream: b, model: m}\n"},
-		{"unsupported kind", "upstreams:\n  - {name: a, kind: anthropic, base_url: https://a}\nmodels:\n  m:\n    - {upstream: a, model: m}\n"},
+		{"unsupported kind", "upstreams:\n  - {name: a, kind: gemini, base_url: https://a}\nmodels:\n  m:\n    - {upstream: a, model: m}\n"},
 		{"missing model on target", "upstreams:\n  - {name: a, base_url: https://a}\nmodels:\n  m:\n    - {upstream: a}\n"},
 	}
 	for _, tc := range tests {

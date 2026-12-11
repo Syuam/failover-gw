@@ -139,8 +139,10 @@ func (c *Config) validate() error {
 		if u.Kind == "" {
 			u.Kind = "openai"
 		}
-		if u.Kind != "openai" {
-			return fmt.Errorf("upstream %q: kind %q is not supported yet (only openai)", u.Name, u.Kind)
+		switch u.Kind {
+		case "openai", "anthropic":
+		default:
+			return fmt.Errorf("upstream %q: unsupported kind %q (openai or anthropic)", u.Name, u.Kind)
 		}
 		if strings.TrimSpace(u.BaseURL) == "" {
 			return fmt.Errorf("upstream %q has no base_url", u.Name)

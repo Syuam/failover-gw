@@ -26,7 +26,7 @@ upstreams:
     api_key: ${SECONDARY_API_KEY}
 
   - name: nativetest
-    kind: openai
+    kind: anthropic
     base_url: https://anthropic.example.com/v1
     api_key: ${NATIVETEST_API_KEY}
     headers:

@@ -37,6 +37,8 @@ the switch invisible and prevents duplicate output.
 |---|---|---|
 | OpenAI chat SSE | non-empty `delta.content`, non-empty `delta.tool_calls` / `function_call` | role frame, `reasoning_content`, keepalive, empty deltas |
 | OpenAI non-stream | non-empty `message.content`, tool calls | empty content, no choices |
+| Anthropic SSE | `content_block_delta` with a non-empty `text_delta`, `tool_use` block start | `message_start`, `content_block_start` (text), `ping`, empty deltas |
+| Anthropic non-stream | a `text` block with text, a `tool_use` block | empty content array |
 
 `[DONE]` before any effective frame is an empty delivery: fail over. `[DONE]`
 after content ends the response immediately — a keep-alive upstream that never

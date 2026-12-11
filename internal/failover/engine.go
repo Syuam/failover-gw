@@ -2,7 +2,6 @@ package failover
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -125,6 +124,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	var lastErr error
+	lastStatus := 0
 	attempts := 0
 	for _, cand := range order {
 		if r.Context().Err() != nil {
@@ -138,6 +138,9 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		attempts++
 		hopStart := time.Now()
 		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
+		if status != 0 {
+			lastStatus = status
+		}
 		elapsed := time.Since(hopStart)
 		e.metrics.Inc("failover_hops_total", "Hops by outcome",
 			"upstream", cand.up.Name, "outcome", outcome.String())
@@ -150,10 +153,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// request, not the upstream, and 429 is backpressure: neither may push
 		// a provider into cooldown. Credential/quota faults (401/402/403) and
 		// 5xx do cool it down. A caller that hung up says nothing either.
-		requestFault := status == http.StatusBadRequest || status == http.StatusNotFound ||
-			status == http.StatusConflict || status == http.StatusRequestEntityTooLarge ||
-			status == http.StatusUnsupportedMediaType || status == http.StatusUnprocessableEntity
-		skipCooldown := requestFault || status == http.StatusTooManyRequests
+		skipCooldown := requestFault(status) || status == http.StatusTooManyRequests
 		switch {
 		case cand.probe:
 			if outcome != outcomeDelivered && outcome != outcomeClientGone {
@@ -192,7 +192,25 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.log.Error("order failed", "model", meta.Model, "elapsed", time.Since(start), "err", lastErr)
 	}
 	w.Header().Set("X-Failover-Attempts", strconv.Itoa(attempts))
-	writeError(w, http.StatusBadGateway, "all upstreams failed")
+	status := http.StatusBadGateway
+	message := "all upstreams failed"
+	if requestFault(lastStatus) {
+		status = lastStatus
+		message = "request rejected by the configured upstreams"
+	}
+	writeError(w, status, message)
+}
+
+// requestFault reports whether an upstream status rejects this request rather
+// than the upstream (bad body, unknown model, too large, unsupported media).
+func requestFault(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity:
+		return true
+	}
+	return false
 }
 
 func (e *Engine) authorized(r *http.Request) bool {
@@ -259,8 +277,15 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		cancel(nil)
 	}()
 
-	req, err := e.buildRequest(hopCtx, cand.up, cand.target.Model, body)
+	ad, err := adapterFor(cand.up.Kind)
 	if err != nil {
+		return outcomeError, 0, err
+	}
+	req, err := ad.buildRequest(hopCtx, cand.up, cand.target.Model, body)
+	if err != nil {
+		if errors.Is(err, errUnsupported) {
+			return outcomeError, http.StatusBadRequest, err
+		}
 		return outcomeError, 0, fmt.Errorf("build request: %w", err)
 	}
 	resp, err := e.client.Do(req)
@@ -282,48 +307,53 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 	}
 
 	if !stream {
-		return e.nonStreamAttempt(w, cand, resp.Body, hopCtx, r)
+		return e.nonStreamAttempt(w, cand, ad, resp.Body, hopCtx, r)
 	}
-	return e.streamAttempt(w, cand, resp.Body, hopCtx, r, timer)
+	return e.streamAttempt(w, cand, ad, resp.Body, hopCtx, r, timer)
 }
 
 // streamAttempt forwards the upstream stream only after the first effective
 // frame. Until then every byte stays in a local buffer, so a hop that dies or
 // times out is invisible to the client and can be safely replaced.
-func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, body io.Reader,
+func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter, body io.Reader,
 	hopCtx context.Context, r *http.Request, timer *time.Timer) (hopOutcome, int, error) {
 
 	br := bufio.NewReaderSize(body, 64<<10)
-	var pending bytes.Buffer
-	sniffer := &Sniffer{Kind: cand.up.Kind}
+	var pending [][]byte
 	committed := false
 
 	for {
 		line, readErr := br.ReadBytes('\n')
 		if len(line) > 0 {
+			result, frames := ad.feed(line)
 			if !committed {
-				pending.Write(line)
-				switch sniffer.Feed(line) {
+				pending = append(pending, frames...)
+				switch result {
 				case SniffEffective:
 					committed = true
 					timer.Stop()
 					w.Header().Set("X-Failover-Upstream", cand.up.Name)
 					writeSSEHeaders(w)
-					if _, err := w.Write(pending.Bytes()); err != nil {
-						return outcomeClientGone, 0, err
+					for _, frame := range pending {
+						if _, err := w.Write(frame); err != nil {
+							return outcomeClientGone, 0, err
+						}
 					}
-					pending.Reset()
+					pending = nil
 					flush(w)
 				case SniffTerminal:
-					// [DONE] before any content: nothing was delivered.
 					return outcomeEmpty, 0, errors.New("stream ended before any content")
 				}
 			} else {
-				if _, err := w.Write(line); err != nil {
-					return outcomeClientGone, 0, err
+				for _, frame := range frames {
+					if _, err := w.Write(frame); err != nil {
+						return outcomeClientGone, 0, err
+					}
 				}
-				flush(w)
-				if isDoneLine(line) {
+				if len(frames) > 0 {
+					flush(w)
+				}
+				if result == SniffTerminal {
 					return outcomeDelivered, 0, nil
 				}
 			}
@@ -341,7 +371,6 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, body io.Re
 			return outcomeWindow, 0, ErrWindow
 		}
 		if committed {
-			// Content already reached the client; never replay this hop.
 			e.log.Warn("upstream stream broke after delivery",
 				"upstream", cand.up.Name, "err", readErr)
 			return outcomeDelivered, 0, nil
@@ -354,7 +383,7 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, body io.Re
 	return outcomeEmpty, 0, errors.New("stream ended before any content")
 }
 
-func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, body io.Reader,
+func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adapter, body io.Reader,
 	hopCtx context.Context, r *http.Request) (hopOutcome, int, error) {
 
 	respBody, err := io.ReadAll(io.LimitReader(body, maxBody))
@@ -367,50 +396,20 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, body io
 		}
 		return outcomeError, 0, err
 	}
-	if !EffectiveBody(respBody) {
+	if !ad.effectiveBody(respBody) {
 		return outcomeEmpty, 0, errors.New("empty completion body")
+	}
+	converted, err := ad.convertBody(respBody)
+	if err != nil {
+		return outcomeError, 0, err
 	}
 	w.Header().Set("X-Failover-Upstream", cand.up.Name)
 	writeJSONHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(respBody); err != nil {
+	if _, err := w.Write(converted); err != nil {
 		return outcomeClientGone, 0, err
 	}
 	return outcomeDelivered, 0, nil
-}
-
-func (e *Engine) buildRequest(ctx context.Context, up config.Upstream, model string, body []byte) (*http.Request, error) {
-	rewritten, err := rewriteModel(body, model)
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, up.BaseURL+"/chat/completions", bytes.NewReader(rewritten))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream, application/json")
-	if up.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+up.APIKey)
-	}
-	for k, v := range up.Headers {
-		req.Header.Set(k, v)
-	}
-	return req, nil
-}
-
-func rewriteModel(body []byte, model string) ([]byte, error) {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(body, &m); err != nil {
-		return nil, err
-	}
-	m["model"] = json.RawMessage(strconv.Quote(model))
-	return json.Marshal(m)
-}
-
-func isDoneLine(line []byte) bool {
-	t := bytes.TrimSpace(line)
-	return bytes.Equal(t, []byte("data: [DONE]")) || bytes.Equal(t, []byte("data:[DONE]"))
 }
 
 func writeSSEHeaders(w http.ResponseWriter) {
