@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/yourorg/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/config"
 )
 
 // openaiAdapter forwards OpenAI-compatible upstreams byte for byte, rewriting

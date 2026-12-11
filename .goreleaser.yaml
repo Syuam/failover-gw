@@ -12,9 +12,9 @@ builds:
     goarch: [amd64, arm64]
     ldflags:
       - -s -w
-      - -X github.com/yourorg/failover-gw/internal/version.Version={{.Version}}
-      - -X github.com/yourorg/failover-gw/internal/version.Commit={{.Commit}}
-      - -X github.com/yourorg/failover-gw/internal/version.Date={{.Date}}
+      - -X github.com/Syuam/failover-gw/internal/version.Version={{.Version}}
+      - -X github.com/Syuam/failover-gw/internal/version.Commit={{.Commit}}
+      - -X github.com/Syuam/failover-gw/internal/version.Date={{.Date}}
 
 archives:
   - formats: [tar.gz]

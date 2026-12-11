@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
-	"github.com/yourorg/failover-gw/internal/failover"
-	"github.com/yourorg/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/failover"
+	"github.com/Syuam/failover-gw/internal/metrics"
 )
 
 // New builds the gateway's HTTP surface.

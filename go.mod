@@ -1,4 +1,4 @@
-module github.com/yourorg/failover-gw
+module github.com/Syuam/failover-gw
 
 go 1.24
 

@@ -1,5 +1,8 @@
 # failover-gw
 
+[![CI](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml/badge.svg)](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
 A small, self-hosted **failover gateway** for LLM upstreams: one OpenAI-compatible
 endpoint in front of many providers, with a pre-output deadline, content-aware
 delivery tracking, cooldowns and no replay after the customer has seen output.

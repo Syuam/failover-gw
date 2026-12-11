@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
-	"github.com/yourorg/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/metrics"
 )
 
 func TestAnthropicBuildRequest(t *testing.T) {

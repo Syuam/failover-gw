@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/yourorg/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/config"
 )
 
 // errUnsupported marks a request this adapter cannot express upstream (for

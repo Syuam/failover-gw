@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
-	"github.com/yourorg/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/metrics"
 )
 
 // A keep-alive upstream may leave the connection open after [DONE]. The

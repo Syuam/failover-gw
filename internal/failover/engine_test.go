@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
-	"github.com/yourorg/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/metrics"
 )
 
 func testConfig(t *testing.T, a, b string, streamWindow, nonStreamWindow time.Duration) *config.Config {

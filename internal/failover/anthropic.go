@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/config"
 )
 
 const anthropicVersion = "2023-06-01"

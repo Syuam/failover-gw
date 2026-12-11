@@ -12,11 +12,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/yourorg/failover-gw/internal/config"
-	"github.com/yourorg/failover-gw/internal/failover"
-	"github.com/yourorg/failover-gw/internal/metrics"
-	"github.com/yourorg/failover-gw/internal/server"
-	"github.com/yourorg/failover-gw/internal/version"
+	"github.com/Syuam/failover-gw/internal/config"
+	"github.com/Syuam/failover-gw/internal/failover"
+	"github.com/Syuam/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/server"
+	"github.com/Syuam/failover-gw/internal/version"
 )
 
 func main() {
