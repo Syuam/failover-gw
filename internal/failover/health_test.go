@@ -6,7 +6,7 @@ import (
 )
 
 func TestHealthBackoff(t *testing.T) {
-	h := NewHealth(100*time.Millisecond, 400*time.Millisecond)
+	h := NewHealth(100*time.Millisecond, 400*time.Millisecond, time.Minute)
 	now := time.Now()
 
 	if ok, cooling := h.Admit("a", now); !ok || cooling {
@@ -31,7 +31,7 @@ func TestHealthBackoff(t *testing.T) {
 }
 
 func TestHealthIsolatedPerUpstream(t *testing.T) {
-	h := NewHealth(time.Minute, time.Minute)
+	h := NewHealth(time.Minute, time.Minute, time.Minute)
 	now := time.Now()
 	h.Fail("a", now)
 	if _, cooling := h.Admit("b", now); cooling {

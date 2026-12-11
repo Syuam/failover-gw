@@ -25,6 +25,32 @@ const maxBody = 32 << 20
 // pre-output window.
 var ErrWindow = errors.New("pre-output window expired")
 
+// errLineTooLong marks a single upstream SSE line beyond the safety cap.
+var errLineTooLong = errors.New("upstream stream line exceeds 4MB cap")
+
+// retryAfterStash carries the Retry-After hint from one attempt to the hop
+// retry loop; it is scoped to a single hop so concurrent requests never race.
+type retryAfterStash struct{ d time.Duration }
+
+// set records the upstream's Retry-After header (integer-seconds form; the
+// HTTP-date form is deliberately ignored since sub-minute precision is what
+// matters here and virtually all LLM providers emit the integer form).
+func (s *retryAfterStash) set(header string) {
+	if header == "" {
+		return
+	}
+	if secs, err := strconv.Atoi(strings.TrimSpace(header)); err == nil && secs >= 0 {
+		s.d = time.Duration(secs) * time.Second
+	}
+}
+
+// take returns the recorded hint and clears it for the next attempt.
+func (s *retryAfterStash) take() time.Duration {
+	d := s.d
+	s.d = 0
+	return d
+}
+
 type hopOutcome int
 
 const (
@@ -156,13 +182,30 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		skipCooldown := requestFault(status) || status == http.StatusTooManyRequests
 		switch {
 		case cand.probe:
-			if outcome != outcomeDelivered && outcome != outcomeClientGone {
-				e.log.Warn("probe hop failed",
-					"upstream", cand.up.Name, "outcome", outcome.String(), "err", err)
+			switch {
+			case outcome == outcomeDelivered:
+				e.health.Success(cand.up.Name)
+			case outcome == outcomeClientGone || skipCooldown:
+				// a probe says nothing about the upstream when the caller
+				// hung up or the request itself was rejected
+			default:
+				// Half-open breaker semantics: a failed probe re-cools the
+				// upstream with escalating backoff. Without this, an upstream
+				// whose cooldown merely expires would be treated as healthy by
+				// the next plan, and every single user request would pay the
+				// full pre-output window discovering it is still dead.
+				cooldown := e.health.Fail(cand.up.Name, time.Now())
+				e.log.Warn("probe hop failed, re-cooling",
+					"upstream", cand.up.Name, "outcome", outcome.String(),
+					"status", status, "cooldown", cooldown, "err", err)
 			}
 		case outcome == outcomeDelivered:
 			e.health.Success(cand.up.Name)
 		case outcome == outcomeClientGone || skipCooldown:
+			// inconclusive for health purposes — but if this hop was the
+			// singleflight revalidation probe, release the probe slot so the
+			// next request may try again instead of waiting out the TTL
+			e.health.EndProbe(cand.up.Name)
 			e.log.Info("hop not counted against upstream",
 				"upstream", cand.up.Name, "outcome", outcome.String(), "status", status)
 		default:
@@ -249,10 +292,24 @@ func (e *Engine) plan(targets []config.Target) []candidate {
 func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
 	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, int, error) {
 
+	stash := &retryAfterStash{}
 	for attempt := 0; attempt < 3; attempt++ {
-		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, budget)
-		if status == http.StatusTooManyRequests && attempt < 2 {
+		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, budget, stash)
+		// Probe hops skip the rate-limit backoff: a probe is a disposable
+		// fail-open try, and a failure already re-cools the upstream. Only
+		// healthy candidates earn the retry budget.
+		if status == http.StatusTooManyRequests && attempt < 2 && !cand.probe {
 			delay := time.Duration(1<<attempt) * 800 * time.Millisecond
+			if ra := stash.take(); ra > 0 {
+				// honor the upstream's own rate-limit signal, but waiting
+				// beyond a few seconds costs more than switching providers
+				if ra > 8*time.Second {
+					e.log.Info("retry-after too long, moving on",
+						"upstream", cand.up.Name, "retry_after", ra)
+					return outcome, status, err
+				}
+				delay = ra
+			}
 			e.log.Info("upstream rate limited, backing off",
 				"upstream", cand.up.Name, "delay", delay)
 			select {
@@ -268,7 +325,7 @@ func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
 }
 
 func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
-	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, int, error) {
+	clientModel string, stream bool, body []byte, budget time.Duration, stash *retryAfterStash) (hopOutcome, int, error) {
 
 	hopCtx, cancel := context.WithCancelCause(r.Context())
 	timer := time.AfterFunc(budget, func() { cancel(ErrWindow) })
@@ -302,6 +359,9 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			stash.set(resp.Header.Get("Retry-After"))
+		}
 		return outcomeError, resp.StatusCode,
 			fmt.Errorf("upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
@@ -310,6 +370,27 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		return e.nonStreamAttempt(w, cand, ad, resp.Body, hopCtx, r)
 	}
 	return e.streamAttempt(w, cand, ad, resp.Body, hopCtx, r, timer)
+}
+
+const maxSSELine = 4 << 20
+
+// readSSELine reads one '\n'-terminated line with a hard size cap. ReadBytes
+// would buffer an unbounded single line, letting a broken or hostile upstream
+// grow memory without limit; ErrBufferFull overflow is reassembled up to the
+// cap and then reported as errLineTooLong.
+func readSSELine(br *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		line = append(line, frag...)
+		if err == bufio.ErrBufferFull {
+			if len(line) > maxSSELine {
+				return line, errLineTooLong
+			}
+			continue
+		}
+		return line, err
+	}
 }
 
 // streamAttempt forwards the upstream stream only after the first effective
@@ -323,15 +404,23 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 	committed := false
 
 	for {
-		line, readErr := br.ReadBytes('\n')
+		line, readErr := readSSELine(br)
 		if len(line) > 0 {
 			result, frames := ad.feed(line)
+			if committed {
+				// Any upstream byte — even a blank keepalive — proves life.
+				timer.Reset(e.cfg.StallTimeout.D())
+			}
 			if !committed {
 				pending = append(pending, frames...)
 				switch result {
 				case SniffEffective:
 					committed = true
-					timer.Stop()
+					// Re-arm the hop timer as a post-commit inactivity
+					// watchdog: once content reached the client the hop can
+					// no longer be replayed, but a silent mid-stream upstream
+					// must not hang the client forever.
+					timer.Reset(e.cfg.StallTimeout.D())
 					w.Header().Set("X-Failover-Upstream", cand.up.Name)
 					writeSSEHeaders(w)
 					for _, frame := range pending {
@@ -367,13 +456,17 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 		if r.Context().Err() != nil {
 			return outcomeClientGone, 0, r.Context().Err()
 		}
-		if errors.Is(context.Cause(hopCtx), ErrWindow) {
-			return outcomeWindow, 0, ErrWindow
-		}
 		if committed {
+			// The hop already delivered visible bytes and can never be
+			// replayed — this includes the post-commit watchdog firing
+			// (ErrWindow after commit), so the committed check must come
+			// before the window check. The client keeps what it got.
 			e.log.Warn("upstream stream broke after delivery",
 				"upstream", cand.up.Name, "err", readErr)
 			return outcomeDelivered, 0, nil
+		}
+		if errors.Is(context.Cause(hopCtx), ErrWindow) {
+			return outcomeWindow, 0, ErrWindow
 		}
 		return outcomeError, 0, readErr
 	}

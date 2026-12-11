@@ -68,6 +68,13 @@ type Config struct {
 	NonStreamWindow Duration `yaml:"nonstream_window"`
 	OrderTimeout    Duration `yaml:"order_timeout"`
 
+	// StallTimeout watchdogs upstream inactivity AFTER content commit:
+	// once the first visible byte reached the client the hop can no longer
+	// be replayed, but the upstream may still die mid-stream. Without a
+	// watchdog such a stream would hang forever. Any upstream byte —
+	// including whitespace and ping frames — resets the watchdog.
+	StallTimeout Duration `yaml:"stall_timeout"`
+
 	CooldownBase Duration `yaml:"cooldown_base"`
 	CooldownMax  Duration `yaml:"cooldown_max"`
 
@@ -80,6 +87,7 @@ const (
 	DefaultWindow          = 30 * time.Second
 	DefaultNonStreamWindow = 180 * time.Second
 	DefaultOrderTimeout    = 360 * time.Second
+	DefaultStallTimeout    = 60 * time.Second
 	DefaultCooldownBase    = 30 * time.Second
 	DefaultCooldownMax     = 2 * time.Minute
 )
@@ -113,6 +121,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.OrderTimeout <= 0 {
 		c.OrderTimeout = Duration(DefaultOrderTimeout)
+	}
+	if c.StallTimeout <= 0 {
+		c.StallTimeout = Duration(DefaultStallTimeout)
 	}
 	if c.CooldownBase <= 0 {
 		c.CooldownBase = Duration(DefaultCooldownBase)

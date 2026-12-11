@@ -39,7 +39,7 @@ func testConfig(t *testing.T, a, b string, streamWindow, nonStreamWindow time.Du
 func newTestEngine(t *testing.T, cfg *config.Config) *Engine {
 	t.Helper()
 	client := &http.Client{Transport: &http.Transport{}}
-	return NewEngine(cfg, client, NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D()), metrics.New(), nil)
+	return NewEngine(cfg, client, NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D(), 10*time.Second), metrics.New(), nil)
 }
 
 func doRequest(t *testing.T, eng *Engine, stream bool) *httptest.ResponseRecorder {
@@ -238,5 +238,103 @@ func TestUpstreamHeader(t *testing.T) {
 	rec := doRequest(t, eng, true)
 	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
 		t.Fatalf("X-Failover-Upstream = %q, want b", got)
+	}
+}
+
+// commitThenStallUpstream emits one effective content frame and then stays
+// silent, simulating an upstream that dies mid-stream after commit.
+func commitThenStallUpstream(t *testing.T, calls *atomic.Int32, silent time.Duration) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n")
+		fl.Flush()
+		time.Sleep(silent)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"-late\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+}
+
+func watchdogConfig(t *testing.T, a, b string, stall time.Duration) *config.Config {
+	t.Helper()
+	cfg := testConfig(t, a, b, time.Second, time.Second)
+	cfg.StallTimeout = config.Duration(stall)
+	return cfg
+}
+
+func TestPostCommitStallWatchdogCuts(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := commitThenStallUpstream(t, &aCalls, 3*time.Second)
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	eng := newTestEngine(t, watchdogConfig(t, a.URL, b.URL, 300*time.Millisecond))
+	start := time.Now()
+	rec := doRequest(t, eng, true)
+	elapsed := time.Since(start)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "partial") {
+		t.Fatalf("committed content missing from client stream: %.200s", body)
+	}
+	// the watchdog must cut long before the upstream's 3s silence ends,
+	// so the late frame must never arrive
+	if strings.Contains(body, "-late") {
+		t.Fatalf("late post-stall content leaked into client stream")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("watchdog did not cut promptly: elapsed %v", elapsed)
+	}
+	if bCalls.Load() != 0 {
+		t.Fatalf("post-commit hop must never be replayed, b calls = %d", bCalls.Load())
+	}
+}
+
+func TestPostCommitActivityResetsWatchdog(t *testing.T) {
+	var aCalls atomic.Int32
+	// frames arrive 250ms apart, watchdog at 600ms: each frame resets it,
+	// so the full stream must be delivered even though total time exceeds
+	// the watchdog several times over.
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		frame := func(delta string) {
+			io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\""+delta+"\"},\"finish_reason\":null}]}\n\n")
+			fl.Flush()
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n")
+		for _, part := range []string{"one", "two", "three", "four"} {
+			frame(part)
+			time.Sleep(250 * time.Millisecond)
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer a.Close()
+	var bCalls atomic.Int32
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	eng := newTestEngine(t, watchdogConfig(t, a.URL, b.URL, 600*time.Millisecond))
+	rec := doRequest(t, eng, true)
+	body := rec.Body.String()
+	for _, part := range []string{"one", "two", "three", "four"} {
+		if !strings.Contains(body, part) {
+			t.Fatalf("stream truncated by watchdog despite regular activity, missing %q: %.200s", part, body)
+		}
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("stream did not complete: %.200s", body)
 	}
 }

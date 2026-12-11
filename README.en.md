@@ -17,10 +17,12 @@ failover.
 
 For every request the gateway walks an ordered candidate list:
 
-1. **Pre-output window** (default 30s stream / 180s non-stream). A hop that stays
-   silent for the whole window is cut and the next candidate is tried. Nothing
-   is written to the client before the first effective frame, so the switch is
-   invisible.
+1. **Pre-output window** (default 30s stream / 180s non-stream). A hop that produces
+   no **effective content** (visible text or a tool call) within the window is cut
+   and the next candidate is tried. Role frames, reasoning tokens and heartbeats do
+   not count and do not extend the window — they prove the upstream is alive, not
+   that it is producing. Nothing is written to the client before the first effective
+   frame, so the switch is invisible.
 2. **Content commit**. The first visible content delta or tool call commits the
    hop. From that moment the hop is never replayed — a stream that breaks later
    is reported as a broken stream, not retried against another upstream.
@@ -28,11 +30,38 @@ For every request the gateway walks an ordered candidate list:
    200 JSON body without content/tool calls, counts as a failed hop.
 4. **Cooldown**. Failed hops cool down with exponential backoff (30s → 2m by
    default); a delivered hop clears the record. When every candidate is cooling,
-   the gateway probes them once (fail-open) instead of failing instantly.
-5. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s)
-   before moving on; request faults (400/404/409/413/415/422) and 429s never
-   cool an upstream down, credential/quota faults (401/402/403) and 5xx do.
-6. **Order deadline** (default 360s) bounds the whole walk.
+   the gateway probes them once (fail-open / half-open) instead of failing
+   instantly — and a **failed probe re-cools the upstream with the same backoff**,
+   so probes of a dead upstream converge to once per `cooldown_max` instead of
+   making every user request pay a full pre-output window.
+
+   Revalidation after a cooldown expires is **singleflight**: at most one request
+   is admitted to try the recovering upstream at any moment, while concurrent
+   requests treat it as still cooling and use the backups — a dead upstream never
+   costs a whole herd of concurrent requests a full window each. Inconclusive
+   probes (client hangup, 400/429) release the probe slot immediately.
+
+   **No background health checking, by design**: in the LLM world a probe is not
+   free — every probe is a real upstream call that burns tokens, burns quota and
+   may consume rate-limit headroom. The correct cost of a dead upstream is zero,
+   so recovery is discovered only by real traffic (the first request after a
+   cooldown expires, or a fail-open probe piggybacked on a request that would
+   have failed anyway) rather than by periodic heartbeat calls. The price is at
+   most one extra pre-output window of recovery latency — far cheaper than
+   round-the-clock probing.
+5. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s —
+   an upstream `Retry-After` header is honored instead, unless it exceeds 8s,
+   at which point switching providers is cheaper than waiting) before moving
+   on (fail-open probe hops do not retry); request faults
+   (400/404/409/413/415/422) and 429s never cool an upstream down,
+   credential/quota faults (401/402/403) and 5xx do.
+6. **Post-commit watchdog** (default 60s). Once content reached the client a hop can
+   never be replayed, yet the upstream may still die mid-stream. The watchdog tracks
+   post-commit upstream silence: any byte — even whitespace or ping frames — resets
+   it, and on expiry the upstream connection is cut so the client sees the stream end
+   instead of hanging forever.
+7. **Order deadline** (default 360s) bounds the candidate walk; after commit the
+   watchdog above takes over.
 
 ## Quick start
 
@@ -66,9 +95,10 @@ See `config.example.yaml`. `${ENV}` references are expanded.
 |---|---|---|
 | `listen` | `:8080` | Listen address |
 | `master_key` | empty | Optional bearer key for this gateway |
-| `window` | `30s` | Stream pre-output window per hop |
+| `window` | `30s` | Stream pre-output window per hop (hard budget, no activity extension) |
 | `nonstream_window` | `180s` | Non-stream pre-output window per hop |
-| `order_timeout` | `360s` | Whole-request budget |
+| `order_timeout` | `360s` | Whole-order candidate-walk budget |
+| `stall_timeout` | `60s` | Post-commit upstream silence watchdog |
 | `cooldown_base` / `cooldown_max` | `30s` / `2m` | Failure backoff bounds |
 | `upstreams[]` | — | `name`, `kind` (`openai` or `anthropic`), `base_url` (includes `/v1`), `api_key`, `headers` |
 | `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |

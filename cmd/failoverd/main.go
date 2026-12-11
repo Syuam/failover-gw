@@ -50,7 +50,7 @@ func main() {
 		return
 	}
 
-	health := failover.NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D())
+	health := failover.NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D(), cfg.OrderTimeout.D())
 	reg := metrics.New()
 	engine := failover.NewEngine(cfg, nil, health, reg, logger)
 

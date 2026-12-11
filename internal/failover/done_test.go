@@ -36,7 +36,7 @@ func TestDoneTerminatesWithoutEOF(t *testing.T) {
 		Upstreams:       []config.Upstream{{Name: "a", Kind: "openai", BaseURL: up.URL}},
 		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "m", Priority: 1}}},
 	}
-	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second), metrics.New(), nil)
+	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second, time.Minute), metrics.New(), nil)
 
 	body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()

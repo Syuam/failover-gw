@@ -26,7 +26,7 @@ func testServer(t *testing.T, masterKey string) http.Handler {
 		Upstreams:       []config.Upstream{{Name: "a", Kind: "openai", BaseURL: "http://127.0.0.1:1"}},
 		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "m"}}},
 	}
-	health := failover.NewHealth(time.Second, time.Second)
+	health := failover.NewHealth(time.Second, time.Second, time.Minute)
 	reg := metrics.New()
 	reg.Inc("test_total", "test counter")
 	return New(cfg, failover.NewEngine(cfg, nil, health, reg, nil), reg)

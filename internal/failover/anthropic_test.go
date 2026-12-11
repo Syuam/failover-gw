@@ -71,7 +71,7 @@ func TestAnthropicRejectsTools(t *testing.T) {
 		Upstreams:       []config.Upstream{{Name: "a", Kind: "anthropic", BaseURL: up.URL}},
 		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "m"}}},
 	}
-	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second), metrics.New(), nil)
+	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second, time.Minute), metrics.New(), nil)
 
 	body := `{"model":"m","stream":true,"tools":[{"type":"function","function":{"name":"x"}}],"messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -122,7 +122,7 @@ func TestAnthropicStreamConversion(t *testing.T) {
 		Upstreams:       []config.Upstream{{Name: "a", Kind: "anthropic", BaseURL: up.URL}},
 		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "m-up"}}},
 	}
-	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second), metrics.New(), nil)
+	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second, time.Minute), metrics.New(), nil)
 
 	body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
@@ -158,7 +158,7 @@ func TestAnthropicNonStreamConversion(t *testing.T) {
 		Upstreams:       []config.Upstream{{Name: "a", Kind: "anthropic", BaseURL: up.URL}},
 		Models:          map[string][]config.Target{"m": {{Upstream: "a", Model: "m-up"}}},
 	}
-	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second), metrics.New(), nil)
+	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second, time.Minute), metrics.New(), nil)
 
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()

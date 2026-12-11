@@ -10,6 +10,11 @@ window: 30s
 nonstream_window: 180s
 order_timeout: 360s
 
+# After content commit a hop can never be replayed, but a mid-stream-dead
+# upstream must not hang the client either. Any upstream byte (even blank
+# keepalives) resets this watchdog; silence longer than this cuts the stream.
+stall_timeout: 60s
+
 # Failed hops cool down with exponential backoff.
 cooldown_base: 30s
 cooldown_max: 2m
