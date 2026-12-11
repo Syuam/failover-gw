@@ -22,9 +22,11 @@ stall_timeout: 60s
 sticky_ttl: 30m
 sticky_margin: 0.2
 
-# Dynamic demotion: measured chronic failure may cost an upstream at most
-# this many priority tiers (demotion only, never promotion).
-max_tier_escape: 1
+# Weighted priority: effective rank = priority + priority_weight × success
+# rate. A success-rate gap of 1/weight (0.25 at the default) equals one tier
+# — cheap upstreams must earn their cheapness with reliability, customers
+# come first. 0 restores strict static priority.
+priority_weight: 2
 
 cooldown_base: 30s
 cooldown_max: 2m

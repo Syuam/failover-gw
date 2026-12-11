@@ -95,10 +95,15 @@ type Config struct {
 	StickyTTL    Duration `yaml:"sticky_ttl"`    // how long a home is remembered; 0 disables stickiness
 	StickyMargin float64  `yaml:"sticky_margin"` // composite-score deficit the home may carry and still win
 
-	// Dynamic demotion: measured composite score may push an upstream DOWN
-	// the priority ladder (never up — configured priority is the operator's
-	// cost ceiling). MaxTierEscape caps how many tiers evidence may cost it.
-	MaxTierEscape int `yaml:"max_tier_escape"`
+	// PriorityWeight converts measured reliability into ordering points:
+	// effective rank = priority + PriorityWeight × success_rate. Priority is
+	// therefore a weighted input — the operator's cost preference — never an
+	// absolute guarantee. A cheap tier keeps its seat only while it actually
+	// delivers; a success-rate gap of 1/PriorityWeight points costs exactly
+	// one tier. The customer comes first: a dead-but-cheap provider loses to
+	// a live-but-pricier one as soon as the math says so. 0 restores strict
+	// static priority.
+	PriorityWeight float64 `yaml:"priority_weight"`
 
 	Upstreams []Upstream          `yaml:"upstreams"`
 	Models    map[string][]Target `yaml:"models"`
@@ -114,7 +119,7 @@ const (
 	DefaultCooldownMax     = 2 * time.Minute
 	DefaultStickyTTL       = 30 * time.Minute
 	DefaultStickyMargin    = 0.15
-	DefaultMaxTierEscape   = 1
+	DefaultPriorityWeight  = 2.0
 )
 
 // Load reads path, expands ${ENV} references, applies defaults and validates.
@@ -156,8 +161,11 @@ func (c *Config) applyDefaults() {
 	if c.StickyMargin <= 0 {
 		c.StickyMargin = DefaultStickyMargin
 	}
-	if c.MaxTierEscape < 0 {
-		c.MaxTierEscape = 0
+	if c.PriorityWeight <= 0 {
+		// explicit zero means strict static priority; negative is nonsense
+		if c.PriorityWeight < 0 {
+			c.PriorityWeight = 0
+		}
 	}
 	if c.CooldownBase <= 0 {
 		c.CooldownBase = Duration(DefaultCooldownBase)

@@ -184,8 +184,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			func() float64 { sr, _ := e.stats.score(cand.up.Name); return sr }(), "upstream", cand.up.Name)
 		e.metrics.SetGauge("failover_upstream_composite_score", "Composite measured score per upstream",
 			e.stats.CompositeScore(cand.up.Name), "upstream", cand.up.Name)
-		e.metrics.SetGauge("failover_upstream_demotion", "Tier penalty imposed by measured evidence",
-			float64(e.stats.Demotion(cand.up.Name, e.cfg.MaxTierEscape)), "upstream", cand.up.Name)
+		e.metrics.SetGauge("failover_upstream_effective_rank", "priority + weight*success-rate used for ordering",
+			float64(cand.target.Priority)+e.cfg.PriorityWeight*e.stats.SR(cand.up.Name), "upstream", cand.up.Name)
 		if sr, ttft := e.stats.score(cand.up.Name); outcome == outcomeDelivered {
 			_ = sr
 			e.metrics.SetGauge("failover_upstream_ttft_seconds", "EWMA seconds to first effective byte",
@@ -335,10 +335,15 @@ func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time) []can
 		order = all
 	}
 	sort.SliceStable(order, func(i, j int) bool {
-		pi := order[i].target.Priority - e.stats.Demotion(order[i].up.Name, e.cfg.MaxTierEscape)
-		pj := order[j].target.Priority - e.stats.Demotion(order[j].up.Name, e.cfg.MaxTierEscape)
-		if pi != pj {
-			return pi > pj
+		ei := float64(order[i].target.Priority) + e.cfg.PriorityWeight*e.stats.SR(order[i].up.Name)
+		ej := float64(order[j].target.Priority) + e.cfg.PriorityWeight*e.stats.SR(order[j].up.Name)
+		// deadband: reliability differences below noise keep the static order
+		// instead of oscillating on every EWMA update
+		if ei > ej+0.02 {
+			return true
+		}
+		if ej > ei+0.02 {
+			return false
 		}
 		return e.stats.betterThan(order[i].up.Name, order[j].up.Name)
 	})

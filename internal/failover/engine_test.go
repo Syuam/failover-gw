@@ -469,62 +469,54 @@ func TestAdaptiveTieOrdering(t *testing.T) {
 	}
 }
 
-func TestPriorityTiersNeverCrossed(t *testing.T) {
-	// even with terrible measured stats, a high-priority upstream keeps its
-	// tier position against a low-priority one
-	cfg := testConfig(t, "http://a", "http://b", time.Second, time.Second)
-	eng := newTestEngine(t, cfg)
-	for i := 0; i < 6; i++ {
-		eng.stats.Observe("a", false, 0) // a is measurably horrible
-		eng.stats.Observe("b", true, 0.1)
+func TestWeightedPriorityOrdering(t *testing.T) {
+	// the user's rule: priority is a weighted input, not an absolute order.
+	// a=prio10/sr0.3 vs b=prio5/sr0.9, weight 2 → a: 10+0.6=10.6, b: 5+1.8=6.8
+	// → a still leads: the tier gap is wider than the reliability math.
+	// but with a=prio6 (gap of one) → a: 6.6 < b: 6.8 → b must take the order.
+	mkcfg := func(prioA int) *config.Config {
+		cfg := testConfig(t, "http://a", "http://b", time.Second, time.Second)
+		cfg.PriorityWeight = 2.0
+		cfg.Models["m"][0].Priority = prioA // a
+		cfg.Models["m"][1].Priority = 5     // b
+		return cfg
 	}
-	order := eng.plan(cfg.Targets("m"), 0, time.Now())
+	seedStats := func(eng *Engine) {
+		eng.stats = newUpstreamStats()
+		for i := 0; i < 6; i++ {
+			eng.stats.Observe("a", false, 0) // sr ≈ 0.18
+		}
+		for i := 0; i < 4; i++ {
+			eng.stats.Observe("b", true, 0.1) // sr ≈ 0.94
+		}
+	}
+
+	eng := newTestEngine(t, mkcfg(10))
+	seedStats(eng)
+	order := eng.plan(eng.cfg.Targets("m"), 0, time.Now())
 	if order[0].up.Name != "a" {
-		t.Fatalf("priority tier must dominate measurement: got %q first", order[0].up.Name)
+		t.Fatalf("wide tier gap must survive a reliability deficit, got %q", order[0].up.Name)
+	}
+
+	eng2 := newTestEngine(t, mkcfg(6))
+	seedStats(eng2)
+	order = eng2.plan(eng2.cfg.Targets("m"), 0, time.Now())
+	if order[0].up.Name != "b" {
+		t.Fatalf("customer first: reliable backup must overtake a flaky leader one tier up, got %q", order[0].up.Name)
+	}
+
+	// weight 0 = strict static priority regardless of evidence
+	cfg3 := mkcfg(6)
+	cfg3.PriorityWeight = 0
+	eng3 := newTestEngine(t, cfg3)
+	seedStats(eng3)
+	order = eng3.plan(eng3.cfg.Targets("m"), 0, time.Now())
+	if order[0].up.Name != "a" {
+		t.Fatalf("weight 0 must restore strict static priority, got %q", order[0].up.Name)
 	}
 }
 
 
-func TestDemotionHysteresis(t *testing.T) {
-	stats := newUpstreamStats()
-	// insufficient evidence: no demotion
-	stats.Observe("x", false, 0)
-	if d := stats.Demotion("x", 2); d != 0 {
-		t.Fatalf("single observation must not convict: demotion=%d", d)
-	}
-	// 2 more failures (n=3, sr≈0.42): one tier penalty
-	stats.Observe("x", false, 0)
-	stats.Observe("x", false, 0)
-	if d := stats.Demotion("x", 2); d != 1 {
-		t.Fatalf("moderate failure evidence should cost one tier, got %d", d)
-	}
-	// 3 more failures (n=6, sr≈0.18): two tier penalty
-	for i := 0; i < 3; i++ {
-		stats.Observe("x", false, 0)
-	}
-	if d := stats.Demotion("x", 2); d != 2 {
-		t.Fatalf("severe failure evidence should cost two tiers, got %d", d)
-	}
-	// deadband: a couple of successes inside the hysteresis zone must not free it
-	stats.Observe("x", true, 0.1)
-	stats.Observe("x", true, 0.1)
-	step1 := stats.Demotion("x", 2)
-	// heavy success run: promotion back to zero penalty
-	for i := 0; i < 12; i++ {
-		stats.Observe("x", true, 0.1)
-	}
-	if d := stats.Demotion("x", 2); d != 0 {
-		t.Fatalf("sustained recovery must clear demotion, got %d (was %d)", d, step1)
-	}
-	// maxEscape caps
-	stats2 := newUpstreamStats()
-	for i := 0; i < 8; i++ {
-		stats2.Observe("y", false, 0)
-	}
-	if d := stats2.Demotion("y", 1); d != 1 {
-		t.Fatalf("escape cap must bind: got %d want 1", d)
-	}
-}
 
 func TestStickySessionAffinity(t *testing.T) {
 	var aCalls, bCalls atomic.Int32

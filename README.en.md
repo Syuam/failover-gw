@@ -80,13 +80,18 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## Dynamic scoring and session affinity
 
-**Dynamic demotion (down only)**: each upstream's delivery success rate is
-continuously scored; chronic failures cost it tiers — at most `max_tier_escape`
-(default 1). Demotion never promotes: configured priority is the operator's
-cost ceiling no measurement may breach, but measured failure must yield
-because dead hops still burn upstream quota — loyalty to a bad provider costs
-more than crossing a tier. Promotion back needs sr>0.9 while demotion strikes
-at <0.6; the deadband stops flapping oscillation.
+**Weighted priority (customer first)**: priority is not an absolute order,
+just one input of the ranking formula —
+
+```
+effective rank = priority + priority_weight × measured success rate   (default weight 2)
+```
+
+A success-rate gap of `1/weight` (default 0.25) equals one tier. Example: A at
+priority 3 with 30% success vs B at priority 2 with 80% → A=3.6 < B=3.6+,
+**B takes the order**. A cheap tier must earn its cheapness with reliability;
+the customer getting an answer always outranks loyalty to the cost ordering.
+`priority_weight: 0` restores strict static priority.
 
 **Session affinity** (`sticky_ttl`, default 30m): keeping a long conversation
 on one upstream harvests its prompt cache (cached tokens bill at a fraction),
