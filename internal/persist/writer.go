@@ -1,6 +1,7 @@
 package persist
 
 import (
+	"github.com/Syuam/failover-gw/internal/failover"
 	"encoding/json"
 	"log/slog"
 	"time"
@@ -55,6 +56,16 @@ func (w *Writer) WriteStickyBetray(seed uint64, upstream string, expiresAt time.
 
 func (w *Writer) WriteStickyForgive(seed uint64, upstream string, ttl time.Duration) {
 	w.warn("sticky_forgive", w.store.StickyUpdate(seed, "forgive", upstream, 0, ttl))
+}
+
+func (w *Writer) WriteKey(k failover.KeyExport) {
+	buf, _ := json.Marshal(k)
+	w.warn("key", w.store.c.SetEx(w.store.key("key", k.ID), string(buf), 365*24*3600))
+}
+
+func (w *Writer) DeleteKey(id string) {
+	_, err := w.store.c.Do("DEL", w.store.key("key", id))
+	w.warn("key_delete", err)
 }
 
 func (w *Writer) WriteStats(upstream string, sr, ttft float64, n uint64, lastObs time.Time, ttl time.Duration) {

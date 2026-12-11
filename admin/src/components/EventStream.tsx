@@ -1,4 +1,3 @@
-import { useState } from 'react'
 import type { HopEvent } from '../types'
 
 const kindClass: Record<string, string> = {

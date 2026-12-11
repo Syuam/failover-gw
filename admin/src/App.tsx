@@ -4,9 +4,11 @@ import UpstreamCards from './components/UpstreamCards'
 import ModelRoutes from './components/ModelRoutes'
 import EventStream from './components/EventStream'
 import StickyTable from './components/StickyTable'
-import { loadConn, saveConn, fetchUpstreams, fetchModels, fetchSticky, type ConnConfig } from './api'
+import KeysPanel from './components/KeysPanel'
+import MatrixPanel from './components/MatrixPanel'
+import { loadConn, saveConn, fetchUpstreams, fetchModels, fetchSticky, fetchKeys, fetchMatrix, type ConnConfig } from './api'
 import { streamEvents, type SSEHandle } from './sse'
-import type { Upstream, ModelRoute, StickySession, HopEvent } from './types'
+import type { Upstream, ModelRoute, StickySession, HopEvent, APIKeyItem, KeyMatrixRow } from './types'
 
 const MAX_EVENTS = 300
 
@@ -16,6 +18,8 @@ export default function App() {
   const [upstreams, setUpstreams] = useState<Upstream[]>([])
   const [models, setModels] = useState<ModelRoute[]>([])
   const [sticky, setSticky] = useState<StickySession[]>([])
+  const [keys, setKeys] = useState<APIKeyItem[]>([])
+  const [matrix, setMatrix] = useState<KeyMatrixRow[]>([])
   const [events, setEvents] = useState<HopEvent[]>([])
   const [paused, setPaused] = useState(false)
   const [sseLive, setSseLive] = useState(false)
@@ -33,12 +37,14 @@ export default function App() {
       return
     }
     try {
-      const [u, m, s] = await Promise.all([
-        fetchUpstreams(c), fetchModels(c), fetchSticky(c),
+      const [u, m, s, k, mx] = await Promise.all([
+        fetchUpstreams(c), fetchModels(c), fetchSticky(c), fetchKeys(c), fetchMatrix(c),
       ])
       setUpstreams(u.upstreams || [])
       setModels(m.models || [])
       setSticky(s.sticky || [])
+      setKeys((k.keys || []).map((x) => ({ ...x, bindings: x.bindings || [] })))
+      setMatrix(mx.matrix || [])
       setOnline(true)
     } catch {
       setOnline(false)
@@ -94,6 +100,8 @@ export default function App() {
       )}
       {!conn.key && <div className="alert">请输入 master key 连接网关</div>}
       <UpstreamCards items={upstreams} />
+      <KeysPanel conn={conn} keys={keys} upstreams={upstreams} onChanged={poll} />
+      <MatrixPanel rows={matrix} />
       <div className="grid2">
         <ModelRoutes items={models} />
         <StickyTable items={sticky} />

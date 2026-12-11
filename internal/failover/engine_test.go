@@ -797,3 +797,81 @@ func TestLargeRequestSurvivesSlowUpstream(t *testing.T) {
 			rec2.Header().Get("X-Failover-Upstream"))
 	}
 }
+
+
+func TestKeyScopedPoolBoundary(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "from-a")
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+	cfg := testConfig(t, a.URL, b.URL, time.Second, time.Second)
+	cfg.MasterKey = "master"
+	eng := newTestEngine(t, cfg)
+
+	// create a tenant key bound to upstream b only
+	k, err := eng.keys.Create("tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.keys.Update(k.ID, func(kk *APIKey) { kk.Bindings = []string{"b"} })
+
+	fire := func(key, content string) *httptest.ResponseRecorder {
+		body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"` + content + `"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// tenant key on healthy pool: lands on b (its only allowed upstream)
+	rec := fire(k.ID, "t1")
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("bound key must use b, got %q", got)
+	}
+	// master key: whole pool, uses a (higher priority)
+	rec = fire("master", "t2")
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "a" {
+		t.Fatalf("master should use a, got %q", got)
+	}
+	// unknown key: rejected
+	rec = fire("fgw-nonexistent", "t3")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown key must be 401, got %d", rec.Code)
+	}
+	// disabled key: rejected
+	eng.keys.Update(k.ID, func(kk *APIKey) { kk.Disabled = true })
+	rec = fire(k.ID, "t4")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled key must be 401, got %d", rec.Code)
+	}
+}
+
+func TestPerKeySuccessRateRouting(t *testing.T) {
+	cfg := testConfig(t, "http://a", "http://b", time.Second, time.Second)
+	cfg.PriorityWeight = 2.0
+	eng := newTestEngine(t, cfg)
+	// a chronically fails for THIS key only: global evidence stays clean
+	eng.stats.Observe("a", true, 0.1)
+	eng.stats.Observe("a", true, 0.1)
+	for i := 0; i < 5; i++ {
+		eng.keyStats.Observe("tenant-x", "a", false, 0)
+	}
+	// per-key sr for a is terrible; global is fine. Weighted ordering must
+	// use the key's own evidence: eff_a(key) = 10+2×~0.3 = 10.6 vs
+	// eff_b(key) = 5+2×1 = 7 — hmm, still a leads because of the huge gap.
+	// Use equal priorities to make the effect visible:
+	cfg.Models["m"][1].Priority = 10
+	order := eng.plan(cfg.Targets("m"), 0, time.Now(), "tenant-x")
+	if order[0].up.Name != "b" {
+		t.Fatalf("per-key evidence must demote a for tenant-x, got %q first", order[0].up.Name)
+	}
+	// a DIFFERENT key with clean history still prefers a
+	order2 := eng.plan(cfg.Targets("m"), 0, time.Now(), "tenant-y")
+	if order2[0].up.Name != "a" {
+		t.Fatalf("tenant-y inherits global evidence and prefers a, got %q", order2[0].up.Name)
+	}
+}

@@ -386,3 +386,24 @@ func (s *Store) StatsScanAll() ([]failover.StatsExport, error) {
 	return out, nil
 }
 
+
+// KeysScan reads all persisted api keys for hydration.
+func (s *Store) KeysScan() ([]failover.KeyExport, error) {
+	keys, err := s.c.Scan(s.key("key", "*"))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]failover.KeyExport, 0, len(keys))
+	for _, k := range keys {
+		raw, err := s.c.Get(k)
+		if err != nil || raw == "" {
+			continue
+		}
+		var ex failover.KeyExport
+		if json.Unmarshal([]byte(raw), &ex) != nil {
+			continue
+		}
+		out = append(out, ex)
+	}
+	return out, nil
+}

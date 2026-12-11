@@ -1,5 +1,5 @@
 // 统一的 API 访问层：所有请求带 master key，基地址可配置
-import type { Upstream, ModelRoute, StickySession, HopEvent } from './types'
+import type { Upstream, ModelRoute, StickySession, HopEvent, APIKeyItem, KeyMatrixRow } from './types'
 
 export interface ConnConfig {
   base: string
@@ -38,4 +38,10 @@ export async function fetchSticky(conn: ConnConfig) {
 }
 export async function fetchEvents(conn: ConnConfig) {
   return req<{ events: HopEvent[] }>(conn, '/admin/api/events')
+}
+export async function fetchKeys(conn: ConnConfig) {
+  return req<{ keys: APIKeyItem[] }>(conn, '/admin/api/keys')
+}
+export async function fetchMatrix(conn: ConnConfig) {
+  return req<{ matrix: KeyMatrixRow[] }>(conn, '/admin/api/matrix')
 }

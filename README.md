@@ -99,6 +99,18 @@ B 优先级 2、成功率 80% → A=3.6 < B=3.6+，**B 接单**。便宜层必�
 用户不再为静态排序盲区反复白付首字窗。观测面：`failover_upstream_success_rate` /
 `failover_upstream_ttft_seconds`（`/metrics` gauge）。
 
+## 多租户 key 与池切分
+
+**API Keys**（`/admin/api/keys` CRUD，Redis 透写持久化）：创建时完整 token 只显示一次；
+中文备注可改、可启停、可删除。**key 与上游是多对多绑定**——绑定了上游的 key 只能在绑定的
+池子里换线，** failover 也不能越界**；不绑任何上游 = 全池（默认，向后兼容）。
+master_key 依旧全池通吃并管理 admin API。
+
+**per-key 成功率与优先度**：每把 key 在每个上游独立记账（EWMA），路由时
+`有效分 = priority + weight × 该 key 自己的成功率`——一个租户踩到的烂上游不影响其他租户的排序。
+样本不足时回落全池证据（新 key 继承车队智慧而不是睁眼瞎）。
+`/admin/api/matrix` 输出 key×上游 矩阵：成功率（带 * 标记全池兜底格）+ 有效优先度。
+
 ## 管理面板
 
 `admin/` 目录是一个独立的 React+Vite 前端（深色运营仪表板）：上游健康/成功率卡片、

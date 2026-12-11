@@ -6,7 +6,6 @@ export default function ModelRoutes({ items }: { items: ModelRoute[] }) {
       <h2>模型路由（按有效排序分）</h2>
       {items.map((m) => {
         const sorted = [...m.targets].sort((a, b) => b.effective_rank - a.effective_rank)
-        const maxRank = sorted.length ? sorted[0].effective_rank : 1
         return (
           <div className="route-block" key={m.model}>
             <div className="route-model">{m.model}</div>

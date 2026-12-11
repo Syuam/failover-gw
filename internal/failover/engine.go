@@ -104,6 +104,8 @@ type Engine struct {
 	// instead of a seconds-stale snapshot. Writes are fire-and-logged:
 	// memory stays authoritative, a dead Redis never blocks traffic.
 	store StateWriter
+	keys     *keyStore
+	keyStats *keyStats
 }
 
 // StateWriter is the minimal persistence surface the engine needs.
@@ -114,6 +116,8 @@ type StateWriter interface {
 	WriteStickyBetray(seed uint64, upstream string, expiresAt time.Time, ttl time.Duration)
 	WriteStickyForgive(seed uint64, upstream string, ttl time.Duration)
 	WriteStats(upstream string, sr, ttft float64, n uint64, lastObs time.Time, ttl time.Duration)
+	WriteKey(k KeyExport)
+	DeleteKey(id string)
 }
 
 func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *metrics.Registry, log *slog.Logger) *Engine {
@@ -132,7 +136,8 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log, events: newEventLog(512)}
+	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log, events: newEventLog(512),
+		keys: newKeyStore(), keyStats: newKeyStats(cfg.EvidenceHalfLife.D())}
 	return eng
 }
 
@@ -143,6 +148,12 @@ func (e *Engine) SetStateWriter(w StateWriter) { e.store = w }
 
 // Events exposes the event log for the admin API.
 func (e *Engine) Events() *eventLog { return e.events }
+
+// Keys exposes the credential store for the admin API.
+func (e *Engine) Keys() *keyStore { return e.keys }
+
+// KeyStats exposes per-key evidence.
+func (e *Engine) KeyStats() *keyStats { return e.keyStats }
 
 // UpstreamView is one upstream's admin-dashboard projection.
 type UpstreamView struct {
@@ -225,11 +236,70 @@ func (e *Engine) AdminSticky() []StickyView {
 	return e.sticky.adminList(time.Now())
 }
 
+// PersistKey write-throughs one key mutation.
+func (e *Engine) PersistKey(k *APIKey) {
+	if e.store == nil {
+		return
+	}
+	e.store.WriteKey(KeyExport{
+		ID: k.ID, Name: k.Name, Disabled: k.Disabled,
+		Bindings: append([]string(nil), k.Bindings...), CreatedAt: k.CreatedAt.Unix(),
+	})
+}
+
+// PersistKeyDelete write-throughs a key deletion.
+func (e *Engine) PersistKeyDelete(id string) {
+	if e.store != nil {
+		e.store.DeleteKey(id)
+	}
+}
+
+// AdminKeyMatrix builds the key×upstream success/priority matrix.
+func (e *Engine) AdminKeyMatrix() []KeyMatrixRow {
+	rows := []KeyMatrixRow{}
+	for _, k := range e.keys.List() {
+		row := KeyMatrixRow{Key: maskKey(k.ID), Name: k.Name}
+		for _, u := range e.cfg.Upstreams {
+			cell := KeyUpstreamCell{Upstream: u.Name, Allowed: k.allows(u.Name)}
+			if sr, ok := e.keyStats.sr(k.ID, u.Name); ok {
+				cell.SuccessRate = sr
+				cell.HasEvidence = true
+			} else {
+				cell.SuccessRate = e.stats.SR(u.Name)
+			}
+			cell.EffRank = 0
+			// effective rank needs the model binding's priority; use the best
+			// (highest) priority this upstream has across models as the scale
+			bestPrio := 0
+			for _, targets := range e.cfg.Models {
+				for _, t := range targets {
+					if t.Upstream == u.Name && t.Priority > bestPrio {
+						bestPrio = t.Priority
+					}
+				}
+			}
+			cell.EffRank = float64(bestPrio) + e.cfg.PriorityWeight*cell.SuccessRate
+			row.Upstreams = append(row.Upstreams, cell)
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// maskKey renders a token for display: prefix + last 4.
+func maskKey(id string) string {
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:8] + "…" + id[len(id)-4:]
+}
+
 // StateReader is what hydration needs from the persistence backend.
 type StateReader interface {
 	HealthScan() ([]HealthExport, error)
 	StickyScan() ([]StickyExport, error)
 	StatsScanAll() ([]StatsExport, error)
+	KeysScan() ([]KeyExport, error)
 }
 
 // HydrateFrom loads live persisted state into memory at startup. Returns the
@@ -249,6 +319,10 @@ func (e *Engine) HydrateFrom(r StateReader) int {
 		e.stats.Import(items, now)
 		total += len(items)
 	}
+	if items, err := r.KeysScan(); err == nil && len(items) > 0 {
+		e.keys.Import(items)
+		total += len(items)
+	}
 	return total
 }
 
@@ -266,7 +340,8 @@ func (e *Engine) statsTTL() time.Duration { return 24 * time.Hour }
 
 // ServeHTTP handles POST /v1/chat/completions.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !e.authorized(r) {
+	callerID, authed := e.callerKey(r)
+	if !authed {
 		writeError(w, http.StatusUnauthorized, "invalid gateway key")
 		return
 	}
@@ -293,11 +368,33 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "model not configured")
 		return
 	}
+	// key-scoped pool carving: a key bound to specific upstreams may only
+	// ever consume those — failover cannot escape the binding boundary
+	if callerID != "" {
+		if k, ok := e.keys.Get(callerID); ok && len(k.Bindings) > 0 {
+			scoped := targets[:0]
+			for _, t := range targets {
+				if k.allows(t.Upstream) {
+					scoped = append(scoped, t)
+				}
+			}
+			targets = scoped
+			if len(targets) == 0 {
+				writeError(w, http.StatusForbidden, "no upstream available for this key on this model")
+				return
+			}
+		}
+	}
 
 	deadline := time.Now().Add(e.cfg.OrderTimeout.D())
 	seed := sessionSeed(body)
+	if callerID != "" {
+		// sticky namespaces per tenant so one user's thread never collides
+		// with another's identical opening
+		seed ^= callerSeedSalt(callerID)
+	}
 	inputTokens := estimateInputTokens(body)
-	order := e.plan(targets, seed, time.Now())
+	order := e.plan(targets, seed, time.Now(), callerID)
 
 	start := time.Now()
 	var lastErr error
@@ -341,9 +438,15 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch outcome {
 		case outcomeDelivered:
 			e.stats.Observe(cand.up.Name, true, elapsed.Seconds())
+			if callerID != "" {
+				e.keyStats.Observe(callerID, cand.up.Name, true, elapsed.Seconds())
+			}
 		case outcomeWindow, outcomeEmpty, outcomeError:
 			if !requestFault(status) && status != http.StatusTooManyRequests {
 				e.stats.Observe(cand.up.Name, false, 0)
+				if callerID != "" {
+					e.keyStats.Observe(callerID, cand.up.Name, false, 0)
+				}
 			}
 		}
 		if e.store != nil {
@@ -523,12 +626,26 @@ func (e *Engine) windowFor(cand candidate, stream bool, inputTokens int) time.Du
 	return base + extra
 }
 
-func (e *Engine) authorized(r *http.Request) bool {
-	if e.cfg.MasterKey == "" {
-		return true
-	}
+// callerKey identifies who is calling: master key yields "" (unscoped, whole
+// pool); a user key yields its id; anything else rejects. User keys are looked
+// up in constant time — the hot path stays memory-only.
+func (e *Engine) callerKey(r *http.Request) (string, bool) {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(e.cfg.MasterKey)) == 1
+	if e.cfg.MasterKey != "" && subtle.ConstantTimeCompare([]byte(got), []byte(e.cfg.MasterKey)) == 1 {
+		return "", true
+	}
+	if got == "" {
+		return "", e.cfg.MasterKey == ""
+	}
+	if k, ok := e.keys.Get(got); ok && !k.Disabled {
+		return got, true
+	}
+	return "", false
+}
+
+func (e *Engine) authorized(r *http.Request) bool {
+	_, ok := e.callerKey(r)
+	return ok
 }
 
 // plan orders candidates: healthy first, then (only when every candidate is
@@ -537,7 +654,7 @@ func (e *Engine) authorized(r *http.Request) bool {
 // upstream with the better long-memory success rate — then the faster first
 // byte — goes first. Tiers are never crossed: priority is an operator's
 // cost/quality decision, measurement only breaks ties within it.
-func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time) []candidate {
+func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time, callerID ...string) []candidate {
 	var healthy, all []candidate
 	for _, t := range targets {
 		up, ok := e.cfg.UpstreamByName(t.Upstream)
@@ -557,9 +674,13 @@ func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time) []can
 		}
 		order = all
 	}
+	caller := ""
+	if len(callerID) > 0 {
+		caller = callerID[0]
+	}
 	sort.SliceStable(order, func(i, j int) bool {
-		ei := float64(order[i].target.Priority) + e.cfg.PriorityWeight*e.stats.SR(order[i].up.Name)
-		ej := float64(order[j].target.Priority) + e.cfg.PriorityWeight*e.stats.SR(order[j].up.Name)
+		ei := float64(order[i].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, order[i].up.Name)
+		ej := float64(order[j].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, order[j].up.Name)
 		// deadband: reliability differences below noise keep the static order
 		// instead of oscillating on every EWMA update
 		if ei > ej+0.02 {
@@ -597,6 +718,28 @@ func (e *Engine) filterBetrayed(order []candidate, seed uint64, now time.Time) [
 		return order // nowhere innocent left: ignore the marks
 	}
 	return out
+}
+
+// srFor resolves the success rate one caller should be routed by: the key's
+// own evidence when sufficient, else the global pool evidence — a fresh key
+// inherits fleet wisdom instead of starting blind.
+func (e *Engine) srFor(caller, upstream string) float64 {
+	if caller != "" {
+		if sr, ok := e.keyStats.sr(caller, upstream); ok {
+			return sr
+		}
+	}
+	return e.stats.SR(upstream)
+}
+
+// callerSeedSalt derives a per-tenant sticky namespace salt.
+func callerSeedSalt(callerID string) uint64 {
+	h := uint64(1469598103934665603)
+	for i := 0; i < len(callerID); i++ {
+		h ^= uint64(callerID[i])
+		h *= 1099511628211
+	}
+	return h
 }
 
 // applySticky floats the conversation's remembered home upstream to the front

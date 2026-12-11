@@ -83,6 +83,77 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		reg.WriteProm(w)
 	}))
 
+	// key management CRUD
+	mux.HandleFunc("GET /admin/api/keys", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"keys": keyList(eng)})
+	})))
+	mux.HandleFunc("POST /admin/api/keys", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Name == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "name required"})
+			return
+		}
+		k, err := eng.Keys().Create(in.Name)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		eng.PersistKey(k)
+		// full token is shown exactly once, at creation
+		writeJSON(w, http.StatusOK, map[string]any{"key": k})
+	})))
+	mux.HandleFunc("POST /admin/api/keys/update", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID       string   `json:"id"`
+			Name     *string  `json:"name"`
+			Disabled *bool    `json:"disabled"`
+			Bindings []string `json:"bindings"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
+			return
+		}
+		ok := eng.Keys().Update(in.ID, func(k *failover.APIKey) {
+			if in.Name != nil {
+				k.Name = *in.Name
+			}
+			if in.Disabled != nil {
+				k.Disabled = *in.Disabled
+			}
+			if in.Bindings != nil {
+				k.Bindings = in.Bindings
+			}
+		})
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+			return
+		}
+		if k, exists := eng.Keys().Get(in.ID); exists {
+			eng.PersistKey(k)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+	mux.HandleFunc("POST /admin/api/keys/delete", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
+			return
+		}
+		if !eng.Keys().Delete(in.ID) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+			return
+		}
+		eng.PersistKeyDelete(in.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+	mux.HandleFunc("GET /admin/api/matrix", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"matrix": eng.AdminKeyMatrix()})
+	})))
+
 	// preflight answers for the admin subtree: Go's method patterns don't
 	// match OPTIONS, so browsers' CORS probes need their own registration
 	mux.HandleFunc("OPTIONS /admin/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -151,4 +222,28 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// keyList projects keys with full ids — this endpoint is itself behind the
+// master key, so masking here would only break edit operations without
+// protecting anything. Display-level masking stays a frontend concern.
+func keyList(eng *failover.Engine) []map[string]any {
+	out := []map[string]any{}
+	for _, k := range eng.Keys().List() {
+		out = append(out, map[string]any{
+			"id":         k.ID,
+			"name":       k.Name,
+			"disabled":   k.Disabled,
+			"bindings":   k.Bindings,
+			"created_at": k.CreatedAt,
+		})
+	}
+	return out
+}
+
+func maskKeyID(id string) string {
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:8] + "…" + id[len(id)-4:]
 }
