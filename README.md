@@ -112,9 +112,16 @@ B 优先级 2、成功率 80% → A=3.6 < B=3.6+，**B 接单**。便宜层必�
 | `nonstream_window` | `180s` | 非流式单跳窗口 |
 | `order_timeout` | `360s` | 整单候选遍历预算 |
 | `stall_timeout` | `60s` | 提交后上游沉默看门狗 |
+| `window_per_1k` | `2s` | 动态窗口：每 1k 输入 token 追加的首字预算 |
+| `window_max_extra` | `120s` | 动态追加的上限 |
 | `cooldown_base` / `cooldown_max` | `30s` / `2m` | 冷却退避上下限 |
 | `upstreams[]` | — | `name`、`kind`（`openai` 或 `anthropic`）、`base_url`（含 `/v1`）、`api_key`、`headers`、可选 `window` |
 | `models{}` | — | 客户端模型 → 有序 `{upstream, model, priority, weight}`，每条可带 `window` |
+
+**窗口随请求大小缩放**：prefill 时间随输入线性增长——200k token 的会话花几分钟出首字是
+物理常态，一句话的闲聊却该快速换线。有效窗口 = 基准 + tokens/1000 × `window_per_1k`
+（封顶 `window_max_extra`）；token 用 chars/4 估算——它只是给超时定预算，不是计费。
+覆盖关系不变：target/上游显式 `window` 替换的是**基准**，缩放照常叠加。
 
 **慢上游必须校准窗口**：硬窗口分不清「死了」和「慢」——超长上下文场景上游 40s+ 才出首个 token
 是常态。全局 30s 一刀切会误杀慢上游，更糟的是**级联灭绝**：每个候选依次被掐，用户拿到 502，

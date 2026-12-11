@@ -15,6 +15,12 @@ order_timeout: 360s
 # keepalives) resets this watchdog; silence longer than this cuts the stream.
 stall_timeout: 60s
 
+# Dynamic window scaling: prefill time grows with input size, so large
+# requests earn extra pre-output budget — base + tokens/1000 × window_per_1k,
+# capped at base + window_max_extra. Token count is estimated (chars/4).
+window_per_1k: 2s
+window_max_extra: 120s
+
 # Failed hops cool down with exponential backoff.
 # Session affinity: conversations return to their last successful upstream
 # (prompt cache = real money). sticky_ttl: how long a home is remembered;

@@ -150,6 +150,14 @@ See `config.example.yaml`. `${ENV}` references are expanded.
 | `upstreams[]` | — | `name`, `kind` (`openai` or `anthropic`), `base_url` (includes `/v1`), `api_key`, `headers` |
 | `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |
 
+**The window scales with request size**: prefill time grows linearly with
+input length — a 200k-token conversation legitimately needs minutes to first
+token while a one-liner should fail over fast. Effective window = base +
+tokens/1000 × `window_per_1k` (capped by `window_max_extra`); tokens are
+estimated as chars/4 — they size a timeout, never a bill. Overrides still
+apply: explicit target/upstream `window` replaces the *base*, scaling adds
+on top as before.
+
 **Calibrate the window for slow upstreams**: a hard window cannot tell "dead"
 apart from "slow" — long-context requests legitimately take 40s+ to first token.
 A fleet-wide 30s default false-kills slow providers and, worse, **cascades**:

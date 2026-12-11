@@ -146,6 +146,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	deadline := time.Now().Add(e.cfg.OrderTimeout.D())
 	seed := sessionSeed(body)
+	inputTokens := estimateInputTokens(body)
 	order := e.plan(targets, seed, time.Now())
 
 	start := time.Now()
@@ -171,7 +172,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				"upstream", cand.up.Name)
 			continue
 		}
-		budget := min(e.windowFor(cand, meta.Stream), remaining)
+		budget := min(e.windowFor(cand, meta.Stream, inputTokens), remaining)
 		attempts++
 		hopStart := time.Now()
 		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
@@ -309,22 +310,32 @@ func requestFault(status int) bool {
 	return false
 }
 
-// windowFor resolves the pre-output budget of one hop: the target binding
-// wins over the upstream default, which wins over the global window. Slow
-// providers — long-context models often need 40s+ before the first token —
-// get their calibrated budget here instead of being false-killed by the
-// fleet-wide default.
-func (e *Engine) windowFor(cand candidate, stream bool) time.Duration {
-	if cand.target.Window > 0 {
-		return cand.target.Window.D()
+// windowFor resolves the pre-output budget of one hop. The base comes from
+// the target binding, then the upstream default, then the global window —
+// and the base scales with the request's input size because prefill time is
+// linear in prompt length: a 200k-token conversation legitimately needs
+// minutes before the first token, while a one-liner should fail over fast.
+// Explicit target/upstream overrides replace the base but keep the scaling —
+// they calibrate the upstream's speed, not the request's size.
+func (e *Engine) windowFor(cand candidate, stream bool, inputTokens int) time.Duration {
+	base := e.cfg.Window.D()
+	if !stream {
+		base = e.cfg.NonStreamWindow.D()
 	}
 	if cand.up.Window > 0 {
-		return cand.up.Window.D()
+		base = cand.up.Window.D()
 	}
-	if !stream {
-		return e.cfg.NonStreamWindow.D()
+	if cand.target.Window > 0 {
+		base = cand.target.Window.D()
 	}
-	return e.cfg.Window.D()
+	if e.cfg.WindowPer1K <= 0 || inputTokens <= 0 {
+		return base
+	}
+	extra := time.Duration(int64(inputTokens) * int64(e.cfg.WindowPer1K.D()) / 1000)
+	if maxExtra := e.cfg.WindowMaxExtra.D(); extra > maxExtra {
+		extra = maxExtra
+	}
+	return base + extra
 }
 
 func (e *Engine) authorized(r *http.Request) bool {

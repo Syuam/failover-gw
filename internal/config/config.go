@@ -105,6 +105,13 @@ type Config struct {
 	// static priority.
 	PriorityWeight float64 `yaml:"priority_weight"`
 
+	// Dynamic window scaling: time to first token grows with input size
+	// because prefill cost is linear in prompt length. The effective window
+	// is base + tokens/1000 × WindowPer1K, capped at base + WindowMaxExtra.
+	// Token counting is an estimate (chars/4) — it sizes a timeout, not a bill.
+	WindowPer1K    Duration `yaml:"window_per_1k"`    // extra seconds per 1k input tokens
+	WindowMaxExtra Duration `yaml:"window_max_extra"` // cap on the dynamic addition
+
 	// EvidenceHalfLife controls how fast measured evidence decays toward the
 	// neutral prior. Without decay a suppressed upstream could never recover:
 	// the weighting starves it of traffic, and starved of traffic it can never
@@ -128,6 +135,8 @@ const (
 	DefaultStickyMargin    = 0.15
 	DefaultPriorityWeight  = 2.0
 	DefaultEvidenceHalfLife = 10 * time.Minute
+	DefaultWindowPer1K      = 2 * time.Second
+	DefaultWindowMaxExtra   = 120 * time.Second
 )
 
 // Load reads path, expands ${ENV} references, applies defaults and validates.
@@ -168,6 +177,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StickyMargin <= 0 {
 		c.StickyMargin = DefaultStickyMargin
+	}
+	if c.WindowPer1K < 0 {
+		c.WindowPer1K = 0
+	}
+	if c.WindowMaxExtra <= 0 {
+		c.WindowMaxExtra = Duration(DefaultWindowMaxExtra)
 	}
 	if c.EvidenceHalfLife <= 0 {
 		c.EvidenceHalfLife = Duration(DefaultEvidenceHalfLife)

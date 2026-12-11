@@ -349,21 +349,21 @@ func TestWindowForResolutionOrder(t *testing.T) {
 	up := cfg.Upstreams[0]
 	// target-level wins over upstream-level
 	c := candidate{target: cfg.Models["m"][0], up: up}
-	if got := eng.windowFor(c, true); got != 3*time.Second {
+	if got := eng.windowFor(c, true, 0); got != 3*time.Second {
 		t.Fatalf("target window: got %v want 3s", got)
 	}
 	// upstream-level wins over global
 	c2 := candidate{target: config.Target{Upstream: "a", Model: "x"}, up: up}
-	if got := eng.windowFor(c2, true); got != 7*time.Second {
+	if got := eng.windowFor(c2, true, 0); got != 7*time.Second {
 		t.Fatalf("upstream window: got %v want 7s", got)
 	}
 	// global stream/nonstream fallback
 	up2 := cfg.Upstreams[1]
 	c3 := candidate{target: config.Target{Upstream: "b", Model: "x"}, up: up2}
-	if got := eng.windowFor(c3, true); got != 10*time.Second {
+	if got := eng.windowFor(c3, true, 0); got != 10*time.Second {
 		t.Fatalf("global stream window: got %v want 10s", got)
 	}
-	if got := eng.windowFor(c3, false); got != 20*time.Second {
+	if got := eng.windowFor(c3, false, 0); got != 20*time.Second {
 		t.Fatalf("global nonstream window: got %v want 20s", got)
 	}
 }
@@ -703,5 +703,97 @@ func TestForgiveOnVoluntaryReturn(t *testing.T) {
 	eng.sticky.forgive(seed, "a")
 	if eng.sticky.isBetrayed(seed, "a", time.Now()) {
 		t.Fatal("forgiveness should clear the betrayal")
+	}
+}
+
+
+func TestEstimateInputTokens(t *testing.T) {
+	small := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
+	big := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("abcdefgh", 5000) + `"}]}`)
+	s := estimateInputTokens(small)
+	b := estimateInputTokens(big)
+	if s < 1 || s > 50 {
+		t.Fatalf("small estimate off: %d", s)
+	}
+	// 40000 chars / 4 ≈ 10000 tokens
+	if b < 8000 || b > 12000 {
+		t.Fatalf("big estimate off: %d", b)
+	}
+}
+
+func TestWindowScalesWithInputSize(t *testing.T) {
+	cfg := testConfig(t, "http://a", "http://b", 10*time.Second, 20*time.Second)
+	cfg.WindowPer1K = config.Duration(2 * time.Second)
+	cfg.WindowMaxExtra = config.Duration(60 * time.Second)
+	eng := newTestEngine(t, cfg)
+	up := cfg.Upstreams[1] // no overrides
+	c := candidate{target: config.Target{Upstream: "b", Model: "x"}, up: up}
+
+	if got := eng.windowFor(c, true, 0); got != 10*time.Second {
+		t.Fatalf("tiny request keeps base window: got %v", got)
+	}
+	// 10k tokens → +20s
+	if got := eng.windowFor(c, true, 10000); got != 30*time.Second {
+		t.Fatalf("10k tokens should add 20s: got %v", got)
+	}
+	// 100k tokens → capped at base+60s
+	if got := eng.windowFor(c, true, 100000); got != 70*time.Second {
+		t.Fatalf("cap must bind: got %v want 70s", got)
+	}
+	// override replaces the base but keeps scaling
+	cfg.Upstreams[0].Window = config.Duration(5 * time.Second)
+	c2 := candidate{target: config.Target{Upstream: "a", Model: "x"}, up: cfg.Upstreams[0]}
+	if got := eng.windowFor(c2, true, 10000); got != 25*time.Second {
+		t.Fatalf("override base 5s + 20s scale: got %v", got)
+	}
+}
+
+func TestLargeRequestSurvivesSlowUpstream(t *testing.T) {
+	// end-to-end: upstream answers at 1.0s. window base 300ms → small request
+	// would fail over, but a large request earns a scaled budget and stays.
+	var aCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		time.Sleep(time.Second)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"big-ctx-ok\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer a.Close()
+	var bCalls atomic.Int32
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	cfg := testConfig(t, a.URL, b.URL, 300*time.Millisecond, time.Second)
+	cfg.WindowPer1K = config.Duration(500 * time.Millisecond) // 1k tokens → +0.5s
+	cfg.WindowMaxExtra = config.Duration(5 * time.Second)
+	eng := newTestEngine(t, cfg)
+
+	// ~8k chars ≈ 2k tokens → window ≈ 300ms + 1s > upstream's 1s answer time
+	bigContent := strings.Repeat("abcdefgh", 1000)
+	body := `{"model":"m","stream":true,"messages":[{"role":"user","content":"` + bigContent + `"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	eng.ServeHTTP(rec, req)
+	if rec.Header().Get("X-Failover-Upstream") != "a" {
+		t.Fatalf("large request must earn a scaled window and stay on a, got %q",
+			rec.Header().Get("X-Failover-Upstream"))
+	}
+	if !strings.Contains(rec.Body.String(), "big-ctx-ok") {
+		t.Fatalf("content missing: %.150s", rec.Body.String())
+	}
+
+	// same upstream, tiny request → 300ms base window, must fail over
+	body2 := `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body2))
+	rec2 := httptest.NewRecorder()
+	eng.ServeHTTP(rec2, req2)
+	if rec2.Header().Get("X-Failover-Upstream") != "b" {
+		t.Fatalf("tiny request must keep the small window and fail over, got %q",
+			rec2.Header().Get("X-Failover-Upstream"))
 	}
 }
