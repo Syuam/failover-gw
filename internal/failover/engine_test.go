@@ -338,3 +338,69 @@ func TestPostCommitActivityResetsWatchdog(t *testing.T) {
 		t.Fatalf("stream did not complete: %.200s", body)
 	}
 }
+
+
+func TestWindowForResolutionOrder(t *testing.T) {
+	cfg := testConfig(t, "http://a", "http://b", 10*time.Second, 20*time.Second)
+	cfg.Upstreams[0].Window = config.Duration(7 * time.Second)
+	cfg.Models["m"][0].Window = config.Duration(3 * time.Second)
+	eng := newTestEngine(t, cfg)
+
+	up := cfg.Upstreams[0]
+	// target-level wins over upstream-level
+	c := candidate{target: cfg.Models["m"][0], up: up}
+	if got := eng.windowFor(c, true); got != 3*time.Second {
+		t.Fatalf("target window: got %v want 3s", got)
+	}
+	// upstream-level wins over global
+	c2 := candidate{target: config.Target{Upstream: "a", Model: "x"}, up: up}
+	if got := eng.windowFor(c2, true); got != 7*time.Second {
+		t.Fatalf("upstream window: got %v want 7s", got)
+	}
+	// global stream/nonstream fallback
+	up2 := cfg.Upstreams[1]
+	c3 := candidate{target: config.Target{Upstream: "b", Model: "x"}, up: up2}
+	if got := eng.windowFor(c3, true); got != 10*time.Second {
+		t.Fatalf("global stream window: got %v want 10s", got)
+	}
+	if got := eng.windowFor(c3, false); got != 20*time.Second {
+		t.Fatalf("global nonstream window: got %v want 20s", got)
+	}
+}
+
+func TestSlowUpstreamNotKilledWithOverride(t *testing.T) {
+	var aCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		// first token at 600ms — beyond the 300ms global window, inside the override
+		time.Sleep(600 * time.Millisecond)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"slow-but-alive\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+	defer a.Close()
+	var bCalls atomic.Int32
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	cfg := testConfig(t, a.URL, b.URL, 300*time.Millisecond, time.Second)
+	// upstream-level override: this provider needs 2s to first token
+	cfg.Upstreams[0].Window = config.Duration(2 * time.Second)
+	eng := newTestEngine(t, cfg)
+
+	rec := doRequest(t, eng, true)
+	if rec.Header().Get("X-Failover-Upstream") != "a" {
+		t.Fatalf("slow upstream with calibrated window must not be false-killed; upstream = %q",
+			rec.Header().Get("X-Failover-Upstream"))
+	}
+	if !strings.Contains(rec.Body.String(), "slow-but-alive") {
+		t.Fatalf("body missing slow upstream content: %.200s", rec.Body.String())
+	}
+	if bCalls.Load() != 0 {
+		t.Fatalf("no failover should have happened, b calls = %d", bCalls.Load())
+	}
+}

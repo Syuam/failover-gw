@@ -79,8 +79,14 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `order_timeout` | `360s` | 整单候选遍历预算 |
 | `stall_timeout` | `60s` | 提交后上游沉默看门狗 |
 | `cooldown_base` / `cooldown_max` | `30s` / `2m` | 冷却退避上下限 |
-| `upstreams[]` | — | `name`、`kind`（`openai` 或 `anthropic`）、`base_url`（含 `/v1`）、`api_key`、`headers` |
-| `models{}` | — | 客户端模型 → 有序 `{upstream, model, priority, weight}` |
+| `upstreams[]` | — | `name`、`kind`（`openai` 或 `anthropic`）、`base_url`（含 `/v1`）、`api_key`、`headers`、可选 `window` |
+| `models{}` | — | 客户端模型 → 有序 `{upstream, model, priority, weight}`，每条可带 `window` |
+
+**慢上游必须校准窗口**：硬窗口分不清「死了」和「慢」——超长上下文场景上游 40s+ 才出首个 token
+是常态。全局 30s 一刀切会误杀慢上游，更糟的是**级联灭绝**：每个候选依次被掐，用户拿到 502，
+其实池子里每家都能答，只是都慢。给慢上游在 `upstreams[].window` 或单条绑定的 `window` 配大预算
+（target 级 > upstream 级 > 全局），真死检测代价变长的部分就是校准值本身——这是物理极限，
+不是设计缺陷。
 
 ## 部署
 

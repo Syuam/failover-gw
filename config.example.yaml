@@ -37,6 +37,10 @@ upstreams:
     headers:
       X-Custom-Header: value
 
+  # Slow provider example: long-context requests need ~45s to first token.
+  # Without this override the hard global window would false-kill it.
+  # window: 60s
+
 models:
   # Client model -> ordered candidates. Higher priority is tried first;
   # weight only breaks ties between equal priorities.

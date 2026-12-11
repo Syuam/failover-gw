@@ -45,6 +45,11 @@ type Upstream struct {
 	BaseURL string            `yaml:"base_url"`
 	APIKey  string            `yaml:"api_key"`
 	Headers map[string]string `yaml:"headers"`
+	// Window overrides the global pre-output window for every hop to this
+	// upstream. Use it for providers that are slow to first token on large
+	// contexts — a hard 30s budget would false-kill them and, worse, cascade:
+	// every candidate killed in turn although all were merely slow.
+	Window Duration `yaml:"window"`
 }
 
 // Target binds a client model to one upstream model at a priority. Higher
@@ -54,6 +59,10 @@ type Target struct {
 	Model    string `yaml:"model"`
 	Priority int    `yaml:"priority"`
 	Weight   int    `yaml:"weight"`
+	// Window overrides both the global and the upstream-level pre-output
+	// window for this specific model binding. Long-context models on slow
+	// providers belong here.
+	Window Duration `yaml:"window"`
 }
 
 type Config struct {
@@ -159,6 +168,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("upstream %q has no base_url", u.Name)
 		}
 		u.BaseURL = strings.TrimRight(u.BaseURL, "/")
+		if u.Window < 0 {
+			return fmt.Errorf("upstream %q: negative window", u.Name)
+		}
 	}
 	if len(c.Models) == 0 {
 		return fmt.Errorf("no models configured")
@@ -168,6 +180,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("model %q has no targets", model)
 		}
 		for _, t := range targets {
+			if t.Window < 0 {
+				return fmt.Errorf("model %q target %q: negative window", model, t.Upstream)
+			}
 			if !seen[t.Upstream] {
 				return fmt.Errorf("model %q references unknown upstream %q", model, t.Upstream)
 			}

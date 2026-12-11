@@ -141,10 +141,6 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	window := e.cfg.Window.D()
-	if !meta.Stream {
-		window = e.cfg.NonStreamWindow.D()
-	}
 	deadline := time.Now().Add(e.cfg.OrderTimeout.D())
 	order := e.plan(targets)
 
@@ -160,7 +156,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if remaining <= 0 {
 			break
 		}
-		budget := min(window, remaining)
+		budget := min(e.windowFor(cand, meta.Stream), remaining)
 		attempts++
 		hopStart := time.Now()
 		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
@@ -254,6 +250,24 @@ func requestFault(status int) bool {
 		return true
 	}
 	return false
+}
+
+// windowFor resolves the pre-output budget of one hop: the target binding
+// wins over the upstream default, which wins over the global window. Slow
+// providers — long-context models often need 40s+ before the first token —
+// get their calibrated budget here instead of being false-killed by the
+// fleet-wide default.
+func (e *Engine) windowFor(cand candidate, stream bool) time.Duration {
+	if cand.target.Window > 0 {
+		return cand.target.Window.D()
+	}
+	if cand.up.Window > 0 {
+		return cand.up.Window.D()
+	}
+	if !stream {
+		return e.cfg.NonStreamWindow.D()
+	}
+	return e.cfg.Window.D()
 }
 
 func (e *Engine) authorized(r *http.Request) bool {

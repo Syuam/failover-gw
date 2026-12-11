@@ -103,6 +103,15 @@ See `config.example.yaml`. `${ENV}` references are expanded.
 | `upstreams[]` | — | `name`, `kind` (`openai` or `anthropic`), `base_url` (includes `/v1`), `api_key`, `headers` |
 | `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |
 
+**Calibrate the window for slow upstreams**: a hard window cannot tell "dead"
+apart from "slow" — long-context requests legitimately take 40s+ to first token.
+A fleet-wide 30s default false-kills slow providers and, worse, **cascades**:
+every candidate is cut in turn and the user gets a 502 although every provider
+was merely slow. Give slow upstreams a larger budget via `upstreams[].window`
+or per-binding `window` (target > upstream > global). The cost — slower dead
+detection by exactly the calibrated amount — is a physical limit, not a design
+flaw.
+
 ## Deploy
 
 ```bash
