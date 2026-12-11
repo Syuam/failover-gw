@@ -1,0 +1,4 @@
+/failoverd
+/config.yaml
+/bin/
+*.log

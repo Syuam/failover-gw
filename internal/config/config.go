@@ -1,0 +1,195 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Duration accepts "30s" / "2m" or a bare number of seconds.
+type Duration time.Duration
+
+func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
+	var s string
+	if err := value.Decode(&s); err == nil {
+		v, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("invalid duration %q: %w", s, err)
+		}
+		*d = Duration(v)
+		return nil
+	}
+	var n int64
+	if err := value.Decode(&n); err != nil {
+		return fmt.Errorf("duration must be a string like \"30s\" or seconds: %w", err)
+	}
+	*d = Duration(time.Duration(n) * time.Second)
+	return nil
+}
+
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Upstream is one provider endpoint. BaseURL is the API root, e.g.
+// https://api.example.com/v1 (no trailing slash, no /chat/completions).
+type Upstream struct {
+	Name    string            `yaml:"name"`
+	Kind    string            `yaml:"kind"` // openai (anthropic, gemini planned)
+	BaseURL string            `yaml:"base_url"`
+	APIKey  string            `yaml:"api_key"`
+	Headers map[string]string `yaml:"headers"`
+}
+
+// Target binds a client model to one upstream model at a priority. Higher
+// priority is tried first; weight only breaks ties between equal priorities.
+type Target struct {
+	Upstream string `yaml:"upstream"`
+	Model    string `yaml:"model"`
+	Priority int    `yaml:"priority"`
+	Weight   int    `yaml:"weight"`
+}
+
+type Config struct {
+	Listen string `yaml:"listen"`
+	// MasterKey protects the gateway itself; empty disables auth (put it
+	// behind your billing gateway and firewall instead).
+	MasterKey string `yaml:"master_key"`
+
+	// Window bounds how long one hop may stay silent BEFORE the first
+	// effective token. Once content reaches the client a hop is never retried.
+	Window          Duration `yaml:"window"`
+	NonStreamWindow Duration `yaml:"nonstream_window"`
+	OrderTimeout    Duration `yaml:"order_timeout"`
+
+	CooldownBase Duration `yaml:"cooldown_base"`
+	CooldownMax  Duration `yaml:"cooldown_max"`
+
+	Upstreams []Upstream          `yaml:"upstreams"`
+	Models    map[string][]Target `yaml:"models"`
+}
+
+const (
+	DefaultListen          = ":8080"
+	DefaultWindow          = 30 * time.Second
+	DefaultNonStreamWindow = 180 * time.Second
+	DefaultOrderTimeout    = 360 * time.Second
+	DefaultCooldownBase    = 30 * time.Second
+	DefaultCooldownMax     = 2 * time.Minute
+)
+
+// Load reads path, expands ${ENV} references, applies defaults and validates.
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), &cfg); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	cfg.applyDefaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func (c *Config) applyDefaults() {
+	if c.Listen == "" {
+		c.Listen = DefaultListen
+	}
+	if c.Window <= 0 {
+		c.Window = Duration(DefaultWindow)
+	}
+	if c.NonStreamWindow <= 0 {
+		c.NonStreamWindow = Duration(DefaultNonStreamWindow)
+	}
+	if c.OrderTimeout <= 0 {
+		c.OrderTimeout = Duration(DefaultOrderTimeout)
+	}
+	if c.CooldownBase <= 0 {
+		c.CooldownBase = Duration(DefaultCooldownBase)
+	}
+	if c.CooldownMax <= 0 || c.CooldownMax < c.CooldownBase {
+		c.CooldownMax = Duration(DefaultCooldownMax)
+	}
+}
+
+func (c *Config) validate() error {
+	if len(c.Upstreams) == 0 {
+		return fmt.Errorf("no upstreams configured")
+	}
+	seen := map[string]bool{}
+	for i := range c.Upstreams {
+		u := &c.Upstreams[i]
+		if u.Name == "" {
+			return fmt.Errorf("upstream #%d has no name", i+1)
+		}
+		if seen[u.Name] {
+			return fmt.Errorf("duplicate upstream %q", u.Name)
+		}
+		seen[u.Name] = true
+		if u.Kind == "" {
+			u.Kind = "openai"
+		}
+		if u.Kind != "openai" {
+			return fmt.Errorf("upstream %q: kind %q is not supported yet (only openai)", u.Name, u.Kind)
+		}
+		if strings.TrimSpace(u.BaseURL) == "" {
+			return fmt.Errorf("upstream %q has no base_url", u.Name)
+		}
+		u.BaseURL = strings.TrimRight(u.BaseURL, "/")
+	}
+	if len(c.Models) == 0 {
+		return fmt.Errorf("no models configured")
+	}
+	for model, targets := range c.Models {
+		if len(targets) == 0 {
+			return fmt.Errorf("model %q has no targets", model)
+		}
+		for _, t := range targets {
+			if !seen[t.Upstream] {
+				return fmt.Errorf("model %q references unknown upstream %q", model, t.Upstream)
+			}
+			if t.Model == "" {
+				return fmt.Errorf("model %q: target %q has no upstream model", model, t.Upstream)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) UpstreamByName(name string) (Upstream, bool) {
+	for _, u := range c.Upstreams {
+		if u.Name == name {
+			return u, true
+		}
+	}
+	return Upstream{}, false
+}
+
+// Targets returns the model's targets ordered by priority desc then weight
+// desc, so the caller can walk them top to bottom.
+func (c *Config) Targets(model string) []Target {
+	targets := append([]Target(nil), c.Models[model]...)
+	sort.SliceStable(targets, func(i, j int) bool {
+		if targets[i].Priority != targets[j].Priority {
+			return targets[i].Priority > targets[j].Priority
+		}
+		return targets[i].Weight > targets[j].Weight
+	})
+	return targets
+}
+
+// Models returns configured model names, sorted.
+func (c *Config) ModelNames() []string {
+	names := make([]string, 0, len(c.Models))
+	for name := range c.Models {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}

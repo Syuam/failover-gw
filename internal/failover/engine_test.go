@@ -1,0 +1,176 @@
+package failover
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/yourorg/failover-gw/internal/config"
+	"github.com/yourorg/failover-gw/internal/metrics"
+)
+
+func testConfig(t *testing.T, a, b string, streamWindow, nonStreamWindow time.Duration) *config.Config {
+	t.Helper()
+	return &config.Config{
+		Window:          config.Duration(streamWindow),
+		NonStreamWindow: config.Duration(nonStreamWindow),
+		OrderTimeout:    config.Duration(10 * time.Second),
+		CooldownBase:    config.Duration(50 * time.Millisecond),
+		CooldownMax:     config.Duration(100 * time.Millisecond),
+		Upstreams: []config.Upstream{
+			{Name: "a", Kind: "openai", BaseURL: a, APIKey: "ka"},
+			{Name: "b", Kind: "openai", BaseURL: b, APIKey: "kb"},
+		},
+		Models: map[string][]config.Target{
+			"m": {
+				{Upstream: "a", Model: "m-up", Priority: 10},
+				{Upstream: "b", Model: "m-up", Priority: 5},
+			},
+		},
+	}
+}
+
+func newTestEngine(t *testing.T, cfg *config.Config) *Engine {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{}}
+	return NewEngine(cfg, client, NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D()), metrics.New(), nil)
+}
+
+func doRequest(t *testing.T, eng *Engine, stream bool) *httptest.ResponseRecorder {
+	t.Helper()
+	body := `{"model":"m","stream":` + boolString(stream) + `,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	eng.ServeHTTP(rec, req)
+	return rec
+}
+
+func boolString(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+// stallUpstream accepts the request and never sends a byte until the client
+// gives up, which is exactly the failure mode the pre-output window exists for.
+func stallUpstream(t *testing.T, calls *atomic.Int32) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+}
+
+func sseUpstream(t *testing.T, calls *atomic.Int32, content string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		frame, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"delta": map[string]any{"content": content}}},
+		})
+		io.WriteString(w, "data: "+string(frame)+"\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+}
+
+func TestFailoverWhenFirstHopStalls(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := stallUpstream(t, &aCalls)
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "hello")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, 120*time.Millisecond, 2*time.Second))
+	rec := doRequest(t, eng, true)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := strings.Count(rec.Body.String(), "hello"); got != 1 {
+		t.Fatalf("body = %q, want exactly one hello", rec.Body.String())
+	}
+	if aCalls.Load() != 1 || bCalls.Load() != 1 {
+		t.Fatalf("calls a=%d b=%d, want 1/1", aCalls.Load(), bCalls.Load())
+	}
+}
+
+func TestFailoverOnEmptyStream(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "second")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, 2*time.Second, 2*time.Second))
+	rec := doRequest(t, eng, true)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "second") {
+		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if bCalls.Load() != 1 {
+		t.Fatalf("second upstream calls = %d, want 1", bCalls.Load())
+	}
+}
+
+func TestNoReplayAfterContent(t *testing.T) {
+	var bCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"AAA"}}]}`+"\n\n")
+		// No [DONE]: the stream broke after content reached the client.
+	}))
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "BBB")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, 2*time.Second, 2*time.Second))
+	rec := doRequest(t, eng, true)
+
+	if got := rec.Body.String(); !strings.Contains(got, "AAA") || strings.Contains(got, "BBB") {
+		t.Fatalf("body = %q, want only the first hop's content", got)
+	}
+	if bCalls.Load() != 0 {
+		t.Fatalf("second upstream was replayed %d times after delivery", bCalls.Load())
+	}
+}
+
+func TestNonStreamEmptyFailsOver(t *testing.T) {
+	var bCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":""}}]}`)
+	}))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, 2*time.Second, 2*time.Second))
+	rec := doRequest(t, eng, false)
+
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"content":"ok"`)) {
+		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+	if bCalls.Load() != 1 {
+		t.Fatalf("second upstream calls = %d, want 1", bCalls.Load())
+	}
+}

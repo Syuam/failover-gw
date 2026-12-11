@@ -1,0 +1,70 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/yourorg/failover-gw/internal/config"
+	"github.com/yourorg/failover-gw/internal/failover"
+	"github.com/yourorg/failover-gw/internal/metrics"
+	"github.com/yourorg/failover-gw/internal/server"
+)
+
+func main() {
+	configPath := flag.String("config", envOr("GATEWAY_CONFIG", "config.yaml"), "path to config.yaml")
+	listen := flag.String("listen", "", "override listen address")
+	flag.Parse()
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		logger.Error("load config failed", "path", *configPath, "err", err)
+		os.Exit(1)
+	}
+	if *listen != "" {
+		cfg.Listen = *listen
+	}
+
+	health := failover.NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D())
+	reg := metrics.New()
+	engine := failover.NewEngine(cfg, nil, health, reg, logger)
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           server.New(cfg, engine, reg),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		logger.Info("failover-gw listening",
+			"addr", cfg.Listen, "upstreams", len(cfg.Upstreams),
+			"models", len(cfg.Models), "window", cfg.Window.D())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("server failed", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
