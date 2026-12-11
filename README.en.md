@@ -116,6 +116,23 @@ could never earn the traffic it needs to clear its name — an explore/exploit
 deadlock; with decay, stale failures fade and recovering upstreams win
 traffic back on merit.
 
+## Error hygiene
+
+Clients never see upstream errors verbatim. Two rules:
+
+1. **Unified terminal errors**: when every candidate is exhausted the client
+   gets one consistent OpenAI-shaped error (`server_error`/`upstream_unavailable`)
+   — no upstream identity, no upstream error text, no supplier topology: those
+   leak operational intelligence and confuse SDK retry logic. An upstream
+   failure is either hidden completely by failover or flattened into this
+   single shape.
+2. **Mid-stream death must speak**: when a committed stream is cut, a unified
+   error frame is appended before the end — a silently truncated stream looks
+   like a finished answer that stopped mid-sentence, which is worse than an
+   explicit interruption. Sole exception: when content completed (finish frame
+   arrived) and only the `[DONE]` terminator is missing, the gateway synthesizes
+   `[DONE]` and closes cleanly instead of alarming the client.
+
 ## Measured tie-ordering
 
 Configured priority is a cost/quality tier and is **never crossed**; inside one

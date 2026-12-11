@@ -2,6 +2,7 @@ package failover
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -569,10 +570,14 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 	br := bufio.NewReaderSize(body, 64<<10)
 	var pending [][]byte
 	committed := false
+	sawFinish := false
 
 	for {
 		line, readErr := readSSELine(br)
 		if len(line) > 0 {
+			if !sawFinish && hasFinishReason(line) {
+				sawFinish = true
+			}
 			result, frames := ad.feed(line)
 			if committed {
 				// Any upstream byte — even a blank keepalive — proves life.
@@ -627,9 +632,14 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 			// The hop already delivered visible bytes and can never be
 			// replayed — this includes the post-commit watchdog firing
 			// (ErrWindow after commit), so the committed check must come
-			// before the window check. The client keeps what it got.
+			// before the window check. The client keeps what it got, plus a
+			// unified error frame marking the truncation — a silently
+			// truncated stream looks like a finished answer that stopped
+			// mid-sentence, which is worse than an explicit interruption.
 			e.log.Warn("upstream stream broke after delivery",
 				"upstream", cand.up.Name, "err", readErr)
+			_, _ = w.Write(streamErrorFrame(upstreamDiedMessage))
+			flush(w)
 			return outcomeDelivered, 0, nil
 		}
 		if errors.Is(context.Cause(hopCtx), ErrWindow) {
@@ -638,9 +648,32 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 		return outcomeError, 0, readErr
 	}
 	if committed {
+		if sawFinish {
+			// content complete, terminator missing: close the stream
+			// properly instead of alarming the client — everything the
+			// answer needed already arrived.
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		} else {
+			// amputated mid-answer: unified truncation notice — the client
+			// must be able to tell "finished" from "interrupted".
+			_, _ = w.Write(streamErrorFrame(upstreamDiedMessage))
+		}
+		flush(w)
 		return outcomeDelivered, 0, nil
 	}
 	return outcomeEmpty, 0, errors.New("stream ended before any content")
+}
+
+// hasFinishReason detects a finish_reason carrying a non-null value in one
+// SSE line without fully parsing it — cheap substring logic is enough here
+// because both OpenAI chunks and the anthropic converter emit the field in
+// exactly these two shapes.
+func hasFinishReason(line []byte) bool {
+	if !bytes.Contains(line, []byte(`"finish_reason"`)) {
+		return false
+	}
+	return !bytes.Contains(line, []byte(`"finish_reason":null`)) ||
+		bytes.Contains(line, []byte(`"finish_reason":"`))
 }
 
 func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adapter, body io.Reader,
@@ -691,10 +724,33 @@ func flush(w http.ResponseWriter) {
 	}
 }
 
+// writeError emits the gateway's unified terminal error. Error hygiene rules:
+// clients must never see upstream internals — no provider names, no upstream
+// status text, no quota/credential details — because those leak the operator's
+// supplier topology and confuse SDK retry logic. Everything is one consistent
+// OpenAI-shaped error; the upstream failure itself is either invisible (the
+// failover worked) or flattened into this single shape (the pool is out).
 func writeError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error": map[string]any{"message": message, "type": "failover_error"},
-	})
+	_ = json.NewEncoder(w).Encode(openAIErrorBody(message))
 }
+
+func openAIErrorBody(message string) map[string]any {
+	return map[string]any{
+		"error": map[string]any{
+			"message": message,
+			"type":    "server_error",
+			"code":    "upstream_unavailable",
+		},
+	}
+}
+
+// streamErrorFrame renders the same unified error as an OpenAI SSE data frame,
+// for interrupting a stream that already committed content to the client.
+func streamErrorFrame(message string) []byte {
+	payload, _ := json.Marshal(openAIErrorBody(message))
+	return append(append([]byte("data: "), payload...), '\n', '\n')
+}
+
+const upstreamDiedMessage = "The upstream connection was interrupted mid-response. The partial output above is incomplete; please retry or continue from it."
