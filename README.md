@@ -9,10 +9,9 @@ A small, self-hosted **failover gateway** for LLM upstreams: one OpenAI-compatib
 endpoint in front of many providers, with a pre-output deadline, content-aware
 delivery tracking, cooldowns and no replay after the customer has seen output.
 
-Deploy it as a standalone service.
-Billing, users and pricing stay in your existing gateway:
-point one of its channels at `failover-gw` and let this service own upstream
-selection and failover.
+Billing, users and pricing stay in your existing gateway: point one of its
+channels at `failover-gw` and let this service own upstream selection and
+failover.
 
 ## Semantics
 

@@ -25,10 +25,10 @@ upstreams:
     base_url: https://secondary.example.com/v1
     api_key: ${SECONDARY_API_KEY}
 
-  - name: nativetest
+  - name: anthropic-native
     kind: anthropic
-    base_url: https://anthropic.example.com/v1
-    api_key: ${NATIVETEST_API_KEY}
+    base_url: https://api.anthropic.com/v1
+    api_key: ${ANTHROPIC_API_KEY}
     headers:
       X-Custom-Header: value
 
@@ -38,4 +38,4 @@ models:
   my-model:
     - { upstream: primary, model: my-model, priority: 12 }
     - { upstream: secondary, model: my-model, priority: 11 }
-    - { upstream: nativetest, model: my-model, priority: -10 }
+    - { upstream: anthropic-native, model: my-model, priority: -10 }
