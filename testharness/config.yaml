@@ -1,0 +1,59 @@
+listen: "127.0.0.1:19090"
+master_key: "test-master-key"
+
+# Short windows keep the integration test fast.
+window: 3s
+nonstream_window: 4s
+order_timeout: 30s
+stall_timeout: 2s
+
+cooldown_base: 4s
+cooldown_max: 8s
+
+sticky_ttl: 10m
+sticky_margin: 0.2
+priority_weight: 2.0
+evidence_half_life: 12s
+
+# every 1k input tokens earns +1s of pre-output window, capped at +8s
+window_per_1k: 1s
+window_max_extra: 8s
+
+upstreams:
+  - name: mock-a
+    kind: openai
+    base_url: http://127.0.0.1:19091/v1
+    api_key: mock
+
+  - name: mock-b
+    kind: openai
+    base_url: http://127.0.0.1:19092/v1
+    api_key: mock
+
+  - name: mock-c
+    kind: anthropic
+    base_url: http://127.0.0.1:19093/v1
+    api_key: mock
+
+  - name: mock-x
+    kind: openai
+    base_url: http://127.0.0.1:19094/v1
+    api_key: mock
+
+models:
+  test-model:
+    - { upstream: mock-a, model: gpt-a, priority: 3 }
+    - { upstream: mock-b, model: gpt-b, priority: 2 }
+    - { upstream: mock-c, model: claude-c, priority: 1 }
+  slow-model:
+    # the long-context model: every candidate may think 4-5s before first
+    # token (production scale: 40-50s) — calibrated per-target windows
+    - { upstream: mock-a, model: gpt-a, priority: 3, window: 6s }
+    - { upstream: mock-b, model: gpt-b, priority: 2, window: 6s }
+    - { upstream: mock-c, model: claude-c, priority: 1, window: 6s }
+  tie-model:
+    - { upstream: mock-a, model: gpt-a, priority: 5 }
+    - { upstream: mock-b, model: gpt-b, priority: 5 }
+  cr-model:
+    - { upstream: mock-x, model: gpt-x, priority: 3 }
+    - { upstream: mock-b, model: gpt-b, priority: 2 }
