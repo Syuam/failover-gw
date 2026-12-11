@@ -127,6 +127,11 @@ B 优先级 2、成功率 80% → A=3.6 < B=3.6+，**B 接单**。便宜层必�
 | GET | `/v1/models` | 已配置的模型名 |
 | GET | `/healthz` | 存活 + 各上游冷却状态 |
 | GET | `/metrics` | Prometheus 文本指标 |
+| GET | `/admin/api/upstreams` | 上游状态+成功率+打分（JSON，供面板） |
+| GET | `/admin/api/models` | 模型路由表+有效排序分 |
+| GET | `/admin/api/sticky` | 活跃粘性会话 |
+| GET | `/admin/api/events` | 近期跳决策事件（ring buffer） |
+| GET | `/admin/api/events/stream` | SSE 实时事件流 |
 
 ## 配置
 

@@ -180,6 +180,11 @@ stop paying window tax for static blind spots. Observable via
 | GET | `/v1/models` | Configured model names |
 | GET | `/healthz` | Liveness + per-upstream cooldown state |
 | GET | `/metrics` | Prometheus text metrics |
+| GET | `/admin/api/upstreams` | upstream state + scores (JSON, for dashboards) |
+| GET | `/admin/api/models` | model routing table with effective ranks |
+| GET | `/admin/api/sticky` | live sticky sessions |
+| GET | `/admin/api/events` | recent hop-decision events (ring buffer) |
+| GET | `/admin/api/events/stream` | live SSE event stream |
 
 ## Configuration
 

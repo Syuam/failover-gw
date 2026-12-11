@@ -228,6 +228,26 @@ func (s *stickyMap) Import(items []StickyExport, now time.Time) {
 	}
 }
 
+// adminList projects live memories for the dashboard.
+func (s *stickyMap) adminList(now time.Time) []StickyView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]StickyView, 0, len(s.m))
+	for seed, e := range s.m {
+		if now.After(e.expires) {
+			continue
+		}
+		v := StickyView{Seed: seed, Home: e.upstream, HomeTTL: e.expires.Sub(now).Seconds()}
+		for up, exp := range e.betrayed {
+			if now.Before(exp) {
+				v.Betrayed = append(v.Betrayed, up)
+			}
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 // sweep drops expired homes; called lazily on record.
 func (s *stickyMap) sweep(now time.Time) {
 	s.mu.Lock()

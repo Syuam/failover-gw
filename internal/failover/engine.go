@@ -98,6 +98,7 @@ type Engine struct {
 	stats   *upstreamStats
 	sticky  *stickyMap
 	log     *slog.Logger
+	events  *eventLog
 	// store, when non-nil, receives every state mutation write-through so
 	// Redis mirrors memory in real time — restarts hydrate exact evidence
 	// instead of a seconds-stale snapshot. Writes are fire-and-logged:
@@ -131,7 +132,7 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
+	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log, events: newEventLog(512)}
 	return eng
 }
 
@@ -139,6 +140,90 @@ func (e *Engine) Health() *Health { return e.health }
 
 // SetStateWriter attaches the write-through persistence target.
 func (e *Engine) SetStateWriter(w StateWriter) { e.store = w }
+
+// Events exposes the event log for the admin API.
+func (e *Engine) Events() *eventLog { return e.events }
+
+// UpstreamView is one upstream's admin-dashboard projection.
+type UpstreamView struct {
+	Name           string  `json:"name"`
+	Kind           string  `json:"kind"`
+	BaseURL        string  `json:"base_url"`
+	Health         string  `json:"health"`
+	SuccessRate    float64 `json:"success_rate"`
+	TTFT           float64 `json:"ttft_seconds"`
+	Composite      float64 `json:"composite_score"`
+	HasEvidence    bool    `json:"has_evidence"`
+}
+
+// AdminUpstreams projects every configured upstream with health + evidence.
+func (e *Engine) AdminUpstreams() []UpstreamView {
+	out := make([]UpstreamView, 0, len(e.cfg.Upstreams))
+	snap := e.health.Snapshot(time.Now())
+	statsSnap := e.stats.Snapshot()
+	for _, u := range e.cfg.Upstreams {
+		health := "ok"
+		if s, known := snap[u.Name]; known {
+			health = s
+		}
+		v := UpstreamView{Name: u.Name, Kind: u.Kind, BaseURL: u.BaseURL, Health: health}
+		if sc, ok := statsSnap[u.Name]; ok {
+			v.SuccessRate = sc[0]
+			v.TTFT = sc[1]
+			v.Composite = e.stats.CompositeScore(u.Name)
+			v.HasEvidence = true
+		} else {
+			v.SuccessRate = 1
+			v.Composite = 1
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// ModelView is one configured model's binding list with effective ranks.
+type ModelView struct {
+	Model   string            `json:"model"`
+	Targets []TargetView      `json:"targets"`
+}
+
+type TargetView struct {
+	Upstream    string  `json:"upstream"`
+	Model       string  `json:"model"`
+	Priority    int     `json:"priority"`
+	EffRank     float64 `json:"effective_rank"`
+	SuccessRate float64 `json:"success_rate"`
+}
+
+// AdminModels projects the model routing table with live effective ranks.
+func (e *Engine) AdminModels() []ModelView {
+	out := make([]ModelView, 0, len(e.cfg.Models))
+	for _, name := range e.cfg.ModelNames() {
+		mv := ModelView{Model: name}
+		for _, t := range e.cfg.Targets(name) {
+			mv.Targets = append(mv.Targets, TargetView{
+				Upstream: t.Upstream, Model: t.Model, Priority: t.Priority,
+				EffRank:     float64(t.Priority) + e.cfg.PriorityWeight*e.stats.SR(t.Upstream),
+				SuccessRate: e.stats.SR(t.Upstream),
+			})
+		}
+		out = append(out, mv)
+	}
+	return out
+}
+
+// StickyView is one remembered conversation for the dashboard.
+type StickyView struct {
+	Seed     uint64   `json:"seed"`
+	Home     string   `json:"home"`
+	Betrayed []string `json:"betrayed,omitempty"`
+	HomeTTL  float64  `json:"home_ttl_seconds"`
+}
+
+// AdminSticky lists live sticky memories.
+func (e *Engine) AdminSticky() []StickyView {
+	return e.sticky.adminList(time.Now())
+}
 
 // StateReader is what hydration needs from the persistence backend.
 type StateReader interface {
@@ -245,6 +330,10 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lastStatus = status
 		}
 		elapsed := time.Since(hopStart)
+		e.events.add(Event{
+			At: time.Now(), Kind: "hop_end", Upstream: cand.up.Name, Model: cand.target.Model,
+			Outcome: outcome.String(), Status: status, Elapsed: float64(elapsed.Milliseconds()),
+		})
 		// measurement-driven ordering evidence: delivered hops count as
 		// success with their time-to-first-byte; judged failures count as
 		// failure. Inconclusive outcomes (client gone, request faults, 429)
@@ -327,6 +416,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			now := time.Now()
 			cooldown := e.health.Fail(cand.up.Name, now)
+			e.events.add(Event{At: now, Kind: "cooling", Upstream: cand.up.Name,
+				Detail: cooldown.String(), Elapsed: float64(elapsed.Milliseconds())})
 			if e.store != nil {
 				e.store.WriteHealthFail(cand.up.Name, 0, now.Add(cooldown), e.failTTL())
 			}
@@ -357,6 +448,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		switch outcome {
 		case outcomeDelivered:
+			e.events.add(Event{At: time.Now(), Kind: "delivered", Upstream: cand.up.Name,
+				Model: meta.Model, Elapsed: float64(time.Since(start).Milliseconds())})
 			if e.cfg.StickyTTL.D() > 0 {
 				e.sticky.record(seed, cand.up.Name, time.Now())
 				if e.store != nil {
@@ -375,6 +468,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	e.metrics.Inc("failover_requests_total", "Requests by result",
 		"model", meta.Model, "result", "failed")
+	e.events.add(Event{At: time.Now(), Kind: "request_failed", Model: meta.Model,
+		Status: 502, Detail: "all upstreams exhausted"})
 	if lastErr != nil {
 		e.log.Error("order failed", "model", meta.Model, "elapsed", time.Since(start), "err", lastErr)
 	}

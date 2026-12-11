@@ -3,12 +3,14 @@ package server
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/Syuam/failover-gw/internal/config"
 	"github.com/Syuam/failover-gw/internal/failover"
+
+	"github.com/Syuam/failover-gw/internal/config"
 	"github.com/Syuam/failover-gw/internal/metrics"
 )
 
@@ -64,7 +66,60 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		reg.WriteProm(w)
 	}))
+
+	// admin API: structured projections for the dashboard frontend
+	mux.HandleFunc("GET /admin/api/upstreams", guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"upstreams": eng.AdminUpstreams()})
+	}))
+	mux.HandleFunc("GET /admin/api/models", guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"models": eng.AdminModels()})
+	}))
+	mux.HandleFunc("GET /admin/api/sticky", guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"sticky": eng.AdminSticky()})
+	}))
+	mux.HandleFunc("GET /admin/api/events", guard(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"events": eng.Events().Recent(200)})
+	}))
+	// live event stream (SSE) for the dashboard
+	mux.HandleFunc("GET /admin/api/events/stream", guard(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.WriteHeader(http.StatusOK)
+		ch := eng.Events().Subscribe()
+		defer eng.Events().Unsubscribe(ch)
+		// greet with recent history so the client catches up
+		for _, ev := range eng.Events().Recent(50) {
+			writeSSEEvent(w, ev)
+		}
+		flusher.Flush()
+		for {
+			select {
+			case ev := <-ch:
+				writeSSEEvent(w, ev)
+				flusher.Flush()
+			case <-r.Context().Done():
+				return
+			case <-time.After(20 * time.Second):
+				fmt.Fprintf(w, ": ping\n\n")
+				flusher.Flush()
+			}
+		}
+	}))
 	return mux
+}
+
+func writeSSEEvent(w http.ResponseWriter, ev failover.Event) {
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(w, "data: %s\n\n", payload)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
