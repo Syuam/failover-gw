@@ -1,44 +1,37 @@
 # failover-gw
 
-[English](README.md) | [中文](README.zh-CN.md)
+[中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml/badge.svg)](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-A small, self-hosted **failover gateway** for LLM upstreams: one OpenAI-compatible
-endpoint in front of many providers, with a pre-output deadline, content-aware
-delivery tracking, cooldowns and no replay after the customer has seen output.
+一个自托管的轻量级 **LLM 上游故障切换网关**：一个 OpenAI 兼容入口挡在多个供应商前面，
+带首字窗、内容提交判定、冷却、全冷却兜底，客户已经看到输出后绝不重放。
 
-Billing, users and pricing stay in your existing gateway: point one of its
-channels at `failover-gw` and let this service own upstream selection and
-failover.
+计费、用户和定价留在你现有的网关里：把它的一条渠道指向 `failover-gw`，
+让这个服务专职负责上游选择与故障切换。
 
-## Semantics
+## 换线语义
 
-For every request the gateway walks an ordered candidate list:
+每个请求按优先级顺序走一遍候选列表：
 
-1. **Pre-output window** (default 30s stream / 180s non-stream). A hop that stays
-   silent for the whole window is cut and the next candidate is tried. Nothing
-   is written to the client before the first effective frame, so the switch is
-   invisible.
-2. **Content commit**. The first visible content delta or tool call commits the
-   hop. From that moment the hop is never replayed — a stream that breaks later
-   is reported as a broken stream, not retried against another upstream.
-3. **Empty delivery**. A stream that ends (`[DONE]`/EOF) with no content, or a
-   200 JSON body without content/tool calls, counts as a failed hop.
-4. **Cooldown**. Failed hops cool down with exponential backoff (30s → 2m by
-   default); a delivered hop clears the record. When every candidate is cooling,
-   the gateway probes them once (fail-open) instead of failing instantly.
-5. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s)
-   before moving on; request faults (400/404/409/413/415/422) and 429s never
-   cool an upstream down, credential/quota faults (401/402/403) and 5xx do.
-6. **Order deadline** (default 360s) bounds the whole walk.
+1. **首字窗**（默认流式 30s / 非流式 180s）。一跳在窗口内一直静默就被掐断，换下一个候选。
+   第一个有效帧到达之前不向客户端写任何字节，所以切换对客户端完全不可见。
+2. **内容提交**。第一个可见的正文增量或工具调用即提交本跳。此后该跳永不重放——之后流断
+   了就如实报错，不会换到另一家再发一遍。
+3. **空交付**。流结束（`[DONE]`/EOF）但没有任何内容，或 200 JSON 里没有 content/tool_calls，
+   都算这一跳失败，换下一家。
+4. **冷却**。失败的上游按指数退避冷却（默认 30s → 2m）；交付成功即清零。全部候选都在冷却时，
+   会对它们各做一次探测（fail-open），而不是立刻报错。
+5. **429 退避**。限流先在同一个上游上重试两次（0.8s、1.6s）再换家；请求错
+   （400/404/409/413/415/422）和 429 不会冷却上游，凭证/额度错（401/402/403）和 5xx 会。
+6. **整单超时**（默认 360s）兜住整条链。
 
-## Quick start
+## 快速开始
 
 ```bash
 go build -o failoverd ./cmd/failoverd
-cp config.example.yaml config.yaml   # edit upstreams and models
+cp config.example.yaml config.yaml   # 改 upstreams 和 models
 export PRIMARY_API_KEY=... SECONDARY_API_KEY=...
 ./failoverd -config config.yaml
 ```
@@ -49,50 +42,50 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"my-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-## Endpoints
+## 接口
 
-| Method | Path | Purpose |
+| 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | `/v1/chat/completions` | OpenAI-compatible chat, stream and non-stream |
-| GET | `/v1/models` | Configured model names |
-| GET | `/healthz` | Liveness + per-upstream cooldown state |
-| GET | `/metrics` | Prometheus text metrics |
+| POST | `/v1/chat/completions` | OpenAI 兼容对话，流式与非流式 |
+| GET | `/v1/models` | 已配置的模型名 |
+| GET | `/healthz` | 存活 + 各上游冷却状态 |
+| GET | `/metrics` | Prometheus 文本指标 |
 
-## Configuration
+## 配置
 
-See `config.example.yaml`. `${ENV}` references are expanded.
+见 `config.example.yaml`，支持 `${ENV}` 环境变量展开。
 
-| Key | Default | Meaning |
+| 键 | 默认 | 含义 |
 |---|---|---|
-| `listen` | `:8080` | Listen address |
-| `master_key` | empty | Optional bearer key for this gateway |
-| `window` | `30s` | Stream pre-output window per hop |
-| `nonstream_window` | `180s` | Non-stream pre-output window per hop |
-| `order_timeout` | `360s` | Whole-request budget |
-| `cooldown_base` / `cooldown_max` | `30s` / `2m` | Failure backoff bounds |
-| `upstreams[]` | — | `name`, `kind` (`openai` or `anthropic`), `base_url` (includes `/v1`), `api_key`, `headers` |
-| `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |
+| `listen` | `:8080` | 监听地址 |
+| `master_key` | 空 | 可选的本网关 Bearer key |
+| `window` | `30s` | 流式单跳首字窗 |
+| `nonstream_window` | `180s` | 非流式单跳窗口 |
+| `order_timeout` | `360s` | 整单预算 |
+| `cooldown_base` / `cooldown_max` | `30s` / `2m` | 冷却退避上下限 |
+| `upstreams[]` | — | `name`、`kind`（`openai` 或 `anthropic`）、`base_url`（含 `/v1`）、`api_key`、`headers` |
+| `models{}` | — | 客户端模型 → 有序 `{upstream, model, priority, weight}` |
 
-## Deploy
+## 部署
 
 ```bash
 sudo install -m 755 failoverd /usr/local/bin/failoverd
 sudo install -d /etc/failover-gw
 sudo install -m 600 config.yaml /etc/failover-gw/config.yaml
-sudo install -m 600 /dev/null /etc/failover-gw/env   # API keys as KEY=value
+sudo install -m 600 /dev/null /etc/failover-gw/env   # API key 写成 KEY=value
 sudo install -m 644 deploy/failover-gw.service /etc/systemd/system/
 sudo systemctl enable --now failover-gw
 ```
 
-Docker: `docker run -p 8080:8080 -v $PWD/config.yaml:/config.yaml:ro -e PRIMARY_API_KEY ghcr.io/syuam/failover-gw:latest`
-(the image entrypoint reads `/config.yaml`; override with `-config`).
+Docker：`docker run -p 8080:8080 -v $PWD/config.yaml:/config.yaml:ro -e PRIMARY_API_KEY ghcr.io/syuam/failover-gw:latest`
+（镜像入口读 `/config.yaml`，可用 `-config` 覆盖）。
 
-Validate a config without starting the server: `failoverd -config config.yaml -check`.
+不起服务校验配置：`failoverd -config config.yaml -check`。
 
-Responses carry `X-Failover-Upstream` (the provider that served them); a final
-502 carries `X-Failover-Attempts` (how many hops were tried).
+响应带 `X-Failover-Upstream`（实际服务的供应商）；最终 502 带
+`X-Failover-Attempts`（尝试了几跳）。
 
-## Metrics
+## 指标
 
 ```
 failover_requests_total{model,result}
@@ -101,16 +94,15 @@ failover_hop_duration_seconds_sum{upstream}
 failover_hop_duration_seconds_count{upstream}
 ```
 
-## Status
+## 现状
 
-- OpenAI-compatible upstreams: full support (stream + non-stream).
-- Anthropic upstreams: text-only conversion (OpenAI in, Messages out, OpenAI
-  SSE back). Requests carrying tools, tool_calls, `tool` messages or images are
-  rejected with 400 until the full converter lands.
-- `-version` prints the build; `-check` validates a config and exits.
-- Planned: Gemini native upstreams, Anthropic tools/tool_calls conversion,
-  multi-key pools, config hot reload, admin API, per-model window overrides.
+- OpenAI 兼容上游：完整支持（流式 + 非流式）。
+- Anthropic 上游：文本转换（OpenAI 入、Messages 出、OpenAI SSE 回）。带 tools、tool_calls、
+  `tool` 消息或图片的请求返回 400，等完整转换器落地。
+- `-version` 打印构建信息；`-check` 校验配置后退出。
+- 计划：Gemini 原生上游、Anthropic tools/tool_calls 完整转换、多 key 池、配置热加载、
+  管理 API、按模型覆盖首字窗。
 
-## License
+## 许可
 
-Apache-2.0. See `LICENSE` and `NOTICE`.
+Apache-2.0，见 `LICENSE` 与 `NOTICE`。
