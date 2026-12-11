@@ -26,7 +26,8 @@ For every request the gateway walks an ordered candidate list:
    default); a delivered hop clears the record. When every candidate is cooling,
    the gateway probes them once (fail-open) instead of failing instantly.
 5. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s)
-   before moving on.
+   before moving on; request faults (400/404/409/413/415/422) and 429s never
+   cool an upstream down, credential/quota faults (401/402/403) and 5xx do.
 6. **Order deadline** (default 360s) bounds the whole walk.
 
 ## Quick start

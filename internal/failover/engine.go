@@ -135,7 +135,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		budget := min(window, remaining)
 		hopStart := time.Now()
-		outcome, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
+		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
 		elapsed := time.Since(hopStart)
 		e.metrics.Inc("failover_hops_total", "Hops by outcome",
 			"upstream", cand.up.Name, "outcome", outcome.String())
@@ -144,19 +144,32 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.metrics.Inc("failover_hop_duration_seconds_count", "Hop count",
 			"upstream", cand.up.Name)
 
-		if !cand.probe {
-			if outcome == outcomeDelivered {
-				e.health.Success(cand.up.Name)
-			} else {
-				cooldown := e.health.Fail(cand.up.Name, time.Now())
-				e.log.Warn("hop failed",
-					"upstream", cand.up.Name, "model", cand.target.Model,
-					"outcome", outcome.String(), "elapsed", elapsed.Round(time.Millisecond),
-					"cooldown", cooldown, "err", err)
+		// A request fault (bad body, unknown model, too large) rejects this
+		// request, not the upstream, and 429 is backpressure: neither may push
+		// a provider into cooldown. Credential/quota faults (401/402/403) and
+		// 5xx do cool it down. A caller that hung up says nothing either.
+		requestFault := status == http.StatusBadRequest || status == http.StatusNotFound ||
+			status == http.StatusConflict || status == http.StatusRequestEntityTooLarge ||
+			status == http.StatusUnsupportedMediaType || status == http.StatusUnprocessableEntity
+		skipCooldown := requestFault || status == http.StatusTooManyRequests
+		switch {
+		case cand.probe:
+			if outcome != outcomeDelivered && outcome != outcomeClientGone {
+				e.log.Warn("probe hop failed",
+					"upstream", cand.up.Name, "outcome", outcome.String(), "err", err)
 			}
-		} else {
-			e.log.Warn("probe hop failed",
-				"upstream", cand.up.Name, "outcome", outcome.String(), "err", err)
+		case outcome == outcomeDelivered:
+			e.health.Success(cand.up.Name)
+		case outcome == outcomeClientGone || skipCooldown:
+			e.log.Info("hop not counted against upstream",
+				"upstream", cand.up.Name, "outcome", outcome.String(), "status", status)
+		default:
+			cooldown := e.health.Fail(cand.up.Name, time.Now())
+			e.log.Warn("hop failed",
+				"upstream", cand.up.Name, "model", cand.target.Model,
+				"outcome", outcome.String(), "status", status,
+				"elapsed", elapsed.Round(time.Millisecond),
+				"cooldown", cooldown, "err", err)
 		}
 
 		switch outcome {
@@ -213,7 +226,7 @@ func (e *Engine) plan(targets []config.Target) []candidate {
 }
 
 func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
-	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, error) {
+	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, int, error) {
 
 	for attempt := 0; attempt < 3; attempt++ {
 		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, budget)
@@ -225,12 +238,12 @@ func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
 			case <-time.After(delay):
 				continue
 			case <-r.Context().Done():
-				return outcomeClientGone, r.Context().Err()
+				return outcomeClientGone, 0, r.Context().Err()
 			}
 		}
-		return outcome, err
+		return outcome, status, err
 	}
-	return outcomeError, errors.New("rate limited")
+	return outcomeError, 0, errors.New("rate limited")
 }
 
 func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,

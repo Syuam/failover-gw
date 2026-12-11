@@ -174,3 +174,55 @@ func TestNonStreamEmptyFailsOver(t *testing.T) {
 		t.Fatalf("second upstream calls = %d, want 1", bCalls.Load())
 	}
 }
+
+func TestClientFaultDoesNotCoolUpstream(t *testing.T) {
+	var aCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"error":{"message":"bad request"}}`)
+	}))
+	defer a.Close()
+	var bCalls atomic.Int32
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, time.Second, time.Second))
+	for i := 0; i < 2; i++ {
+		rec := doRequest(t, eng, true)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-b") {
+			t.Fatalf("request %d: status = %d body = %q", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if aCalls.Load() != 2 {
+		t.Fatalf("400 upstream calls = %d, want 2 (a bad request must not cool it)", aCalls.Load())
+	}
+}
+
+func TestCredentialFaultCoolsUpstream(t *testing.T) {
+	var aCalls atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `{"error":{"message":"bad key"}}`)
+	}))
+	defer a.Close()
+	var bCalls atomic.Int32
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, time.Second, time.Second))
+	for i := 0; i < 2; i++ {
+		rec := doRequest(t, eng, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d", i+1, rec.Code)
+		}
+	}
+	if aCalls.Load() != 1 {
+		t.Fatalf("401 upstream calls = %d, want 1 (it must be cooling)", aCalls.Load())
+	}
+	if bCalls.Load() != 2 {
+		t.Fatalf("healthy upstream calls = %d, want 2", bCalls.Load())
+	}
+}
