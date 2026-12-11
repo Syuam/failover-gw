@@ -105,6 +105,16 @@ type Config struct {
 	// static priority.
 	PriorityWeight float64 `yaml:"priority_weight"`
 
+	// FastRetry allows immediate same-upstream retries for failures that are
+	// both cheap and plausibly transient: connection errors before response
+	// headers (the classic half-open pooled connection) and fast 502/503/504
+	// overload blips. A retry is only justified when the failure cost
+	// milliseconds, never when it costs a window: silence, timeouts, empty
+	// deliveries and deterministic 4xx never retry. FastRetryUnder bounds
+	// what "fast" means — a 503 that took 30s must not be doubled.
+	FastRetry      int      `yaml:"fast_retry"`
+	FastRetryUnder Duration `yaml:"fast_retry_under"`
+
 	// Dynamic window scaling: time to first token grows with input size
 	// because prefill cost is linear in prompt length. The effective window
 	// is base + tokens/1000 × WindowPer1K, capped at base + WindowMaxExtra.
@@ -137,6 +147,8 @@ const (
 	DefaultEvidenceHalfLife = 10 * time.Minute
 	DefaultWindowPer1K      = 2 * time.Second
 	DefaultWindowMaxExtra   = 120 * time.Second
+	DefaultFastRetry        = 1
+	DefaultFastRetryUnder   = 1500 * time.Millisecond
 )
 
 // Load reads path, expands ${ENV} references, applies defaults and validates.
@@ -177,6 +189,14 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StickyMargin <= 0 {
 		c.StickyMargin = DefaultStickyMargin
+	}
+	if c.FastRetry == 0 {
+		c.FastRetry = DefaultFastRetry // unset: sane default
+	} else if c.FastRetry < 0 {
+		c.FastRetry = 0 // explicit negative: disable fast retries entirely
+	}
+	if c.FastRetryUnder <= 0 {
+		c.FastRetryUnder = Duration(DefaultFastRetryUnder)
 	}
 	if c.WindowPer1K < 0 {
 		c.WindowPer1K = 0

@@ -27,6 +27,12 @@ const maxBody = 32 << 20
 // pre-output window.
 var ErrWindow = errors.New("pre-output window expired")
 
+// errPreHeader marks a transport-level failure before any response header
+// arrived — connection refused, reset mid-handshake, half-open pooled
+// connection dying on write. These are cheap (milliseconds) and frequently
+// transient, the only network class worth an immediate same-upstream retry.
+var errPreHeader = errors.New("transport failed before response headers")
+
 // errLineTooLong marks a single upstream SSE line beyond the safety cap.
 var errLineTooLong = errors.New("upstream stream line exceeds 4MB cap")
 
@@ -461,35 +467,73 @@ func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
 	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, int, error) {
 
 	stash := &retryAfterStash{}
+	fastUsed := 0
+	hopStart := time.Now()
 	for attempt := 0; attempt < 3; attempt++ {
 		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, budget, stash)
-		// Probe hops skip the rate-limit backoff: a probe is a disposable
-		// fail-open try, and a failure already re-cools the upstream. Only
-		// healthy candidates earn the retry budget.
-		if status == http.StatusTooManyRequests && attempt < 2 && !cand.probe {
-			delay := time.Duration(1<<attempt) * 800 * time.Millisecond
-			if ra := stash.take(); ra > 0 {
-				// honor the upstream's own rate-limit signal, but waiting
-				// beyond a few seconds costs more than switching providers
-				if ra > 8*time.Second {
-					e.log.Info("retry-after too long, moving on",
-						"upstream", cand.up.Name, "retry_after", ra)
-					return outcome, status, err
+		// Probe hops skip every retry flavor: a probe is a disposable
+		// fail-open try, and failure already re-cools the upstream.
+		if !cand.probe && outcome != outcomeDelivered && outcome != outcomeClientGone {
+			if retriable, delay, fast := e.retryVerdict(status, err, attempt, time.Since(hopStart), stash, fastUsed); retriable {
+				if fast {
+					fastUsed++
 				}
-				delay = ra
-			}
-			e.log.Info("upstream rate limited, backing off",
-				"upstream", cand.up.Name, "delay", delay)
-			select {
-			case <-time.After(delay):
-				continue
-			case <-r.Context().Done():
-				return outcomeClientGone, 0, r.Context().Err()
+				e.log.Info("retrying same upstream",
+					"upstream", cand.up.Name, "status", status, "delay", delay, "attempt", attempt+1)
+				select {
+				case <-time.After(delay):
+					continue
+				case <-r.Context().Done():
+					return outcomeClientGone, 0, r.Context().Err()
+				}
 			}
 		}
 		return outcome, status, err
 	}
 	return outcomeError, 0, errors.New("rate limited")
+}
+
+// retryVerdict decides whether a failed attempt deserves another shot on the
+// SAME upstream, and after what delay. The taxonomy:
+//
+//   - 429: backpressure, retry with backoff (or the upstream's Retry-After)
+//   - pre-header transport errors: half-open connections and blips, retry once
+//     immediately — they cost milliseconds and are overwhelmingly transient
+//   - fast 502/503/504: overload blips, retry once after a short pause — but
+//     only when the failure itself was fast, because doubling a 30s failure
+//     is worse than switching providers
+//
+// Everything else — silence, timeouts, empty deliveries, deterministic 4xx —
+// never retries: the cost of a wrong retry is a full window, the benefit of
+// diversity is immediate.
+func (e *Engine) retryVerdict(status int, err error, attempt int, elapsed time.Duration,
+	stash *retryAfterStash, fastUsed int) (retriable bool, delay time.Duration, fast bool) {
+	if attempt >= 2 {
+		return false, 0, false
+	}
+	if status == http.StatusTooManyRequests {
+		delay := time.Duration(1<<attempt) * 800 * time.Millisecond
+		if ra := stash.take(); ra > 0 {
+			if ra > 8*time.Second {
+				return false, 0, false // waiting longer than switching costs
+			}
+			delay = ra
+		}
+		return true, delay, false
+	}
+	if fastUsed >= e.cfg.FastRetry {
+		return false, 0, false
+	}
+	if errors.Is(err, errPreHeader) {
+		return true, 0, true
+	}
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		if elapsed <= e.cfg.FastRetryUnder.D() {
+			return true, 300 * time.Millisecond, true
+		}
+	}
+	return false, 0, false
 }
 
 func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
@@ -521,7 +565,7 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		if errors.Is(context.Cause(hopCtx), ErrWindow) {
 			return outcomeWindow, 0, ErrWindow
 		}
-		return outcomeError, 0, err
+		return outcomeError, 0, fmt.Errorf("%w: %v", errPreHeader, err)
 	}
 	defer resp.Body.Close()
 

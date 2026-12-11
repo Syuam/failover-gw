@@ -49,18 +49,33 @@ For every request the gateway walks an ordered candidate list:
    have failed anyway) rather than by periodic heartbeat calls. The price is at
    most one extra pre-output window of recovery latency — far cheaper than
    round-the-clock probing.
-5. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s —
+5. **Retry taxonomy (switch vs retry)**. A failure earns a same-upstream retry
+   only when it is both cheap and plausibly transient: **pre-header transport
+   errors** (refused/reset before headers, the classic half-open pooled
+   connection) retry once immediately; **fast 502/503/504** (failing within
+   1.5s, overload blips) retry once after 300ms; 429 backs off per the next
+   item. **Never retried — switched instead**: window timeouts and silence
+   (retrying doubles the window cost on the same dead upstream), 401/402/403
+   (credential/quota faults are deterministic), 400/422 (the request itself
+   is wrong), empty deliveries (same input likely stays empty — diversity
+   beats loyalty), anything after the first byte (correctness red line).
+   Slow 5xx never retries either — doubling a 50s failure costs more than
+   switching. Retries are hop-internal: the hop fails once for cooldown no
+   matter how many attempts it burned. Tunables: `fast_retry` (default 1,
+   negative disables) and `fast_retry_under` (default 1.5s).
+
+6. **429 backoff**. Rate limits retry the same upstream twice (0.8s, 1.6s —
    an upstream `Retry-After` header is honored instead, unless it exceeds 8s,
    at which point switching providers is cheaper than waiting) before moving
    on (fail-open probe hops do not retry); request faults
    (400/404/409/413/415/422) and 429s never cool an upstream down,
    credential/quota faults (401/402/403) and 5xx do.
-6. **Post-commit watchdog** (default 60s). Once content reached the client a hop can
+7. **Post-commit watchdog** (default 60s). Once content reached the client a hop can
    never be replayed, yet the upstream may still die mid-stream. The watchdog tracks
    post-commit upstream silence: any byte — even whitespace or ping frames — resets
    it, and on expiry the upstream connection is cut so the client sees the stream end
    instead of hanging forever.
-7. **Order deadline** (default 360s) bounds the candidate walk; after commit the
+8. **Order deadline** (default 360s) bounds the candidate walk; after commit the
    watchdog above takes over.
 
 ## Quick start

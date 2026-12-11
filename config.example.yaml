@@ -18,6 +18,13 @@ stall_timeout: 60s
 # Dynamic window scaling: prefill time grows with input size, so large
 # requests earn extra pre-output budget — base + tokens/1000 × window_per_1k,
 # capped at base + window_max_extra. Token count is estimated (chars/4).
+# Fast same-upstream retries for cheap transient failures only: pre-header
+# connection errors and fast 502/503/504 blips (never for silence, timeouts,
+# 4xx, or post-commit anything). fast_retry: max immediate retries per hop
+# (negative disables); fast_retry_under: what counts as a fast failure.
+fast_retry: 1
+fast_retry_under: 1500ms
+
 window_per_1k: 2s
 window_max_extra: 120s
 
