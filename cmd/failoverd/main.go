@@ -20,57 +20,6 @@ import (
 	"github.com/Syuam/failover-gw/internal/version"
 )
 
-func convertHealth(in []persist.HealthState) interface{} {
-	out := make([]failover.HealthExport, len(in))
-	for i, x := range in {
-		out[i] = failover.HealthExport(x)
-	}
-	return out
-}
-
-func convertSticky(in []persist.StickyState) interface{} {
-	out := make([]failover.StickyExport, len(in))
-	for i, x := range in {
-		out[i] = failover.StickyExport(x)
-	}
-	return out
-}
-
-func convertStats(in []persist.StatsState) interface{} {
-	out := make([]failover.StatsExport, len(in))
-	for i, x := range in {
-		out[i] = failover.StatsExport(x)
-	}
-	return out
-}
-
-func convertHealthBack(in interface{}) []persist.HealthState {
-	items, _ := in.([]failover.HealthExport)
-	out := make([]persist.HealthState, len(items))
-	for i, x := range items {
-		out[i] = persist.HealthState(x)
-	}
-	return out
-}
-
-func convertStickyBack(in interface{}) []persist.StickyState {
-	items, _ := in.([]failover.StickyExport)
-	out := make([]persist.StickyState, len(items))
-	for i, x := range items {
-		out[i] = persist.StickyState(x)
-	}
-	return out
-}
-
-func convertStatsBack(in interface{}) []persist.StatsState {
-	items, _ := in.([]failover.StatsExport)
-	out := make([]persist.StatsState, len(items))
-	for i, x := range items {
-		out[i] = persist.StatsState(x)
-	}
-	return out
-}
-
 func main() {
 	configPath := flag.String("config", envOr("GATEWAY_CONFIG", "config.yaml"), "path to config.yaml")
 	listen := flag.String("listen", "", "override listen address")
@@ -106,27 +55,18 @@ func main() {
 	reg := metrics.New()
 	engine := failover.NewEngine(cfg, nil, health, reg, logger)
 
-	// optional Redis persistence: hydrate first, then flush every few seconds
+	// optional Redis persistence: memory is authoritative, every mutation is
+	// written through in real time, startup hydrates the live keys back.
 	if cfg.RedisURL != "" {
 		rc, err := persist.Dial(cfg.RedisURL)
 		if err != nil {
 			logger.Error("redis unavailable, continuing purely in-memory", "err", err)
 		} else {
-			flusher := persist.NewFlusher(rc, "failover-gw", 3600, logger)
-			if snap := flusher.Load(); snap != nil {
-				engine.RestoreState(convertHealth(snap.Health), convertSticky(snap.Sticky), convertStats(snap.Stats))
-				logger.Info("state hydrated from redis",
-					"health", len(snap.Health), "sticky", len(snap.Sticky), "stats", len(snap.Stats))
+			store := persist.NewStore(rc, "failover-gw")
+			engine.SetStateWriter(persist.NewWriter(store, logger))
+			if n := engine.HydrateFrom(store); n > 0 {
+				logger.Info("state hydrated from redis", "entries", n)
 			}
-			flusher.Run(5*time.Second, func() *persist.Snapshot {
-				h, s, st := engine.StateSnapshot()
-				return &persist.Snapshot{
-					Health: convertHealthBack(h),
-					Sticky: convertStickyBack(s),
-					Stats:  convertStatsBack(st),
-				}
-			})
-			defer flusher.Stop()
 		}
 	}
 

@@ -98,6 +98,21 @@ type Engine struct {
 	stats   *upstreamStats
 	sticky  *stickyMap
 	log     *slog.Logger
+	// store, when non-nil, receives every state mutation write-through so
+	// Redis mirrors memory in real time — restarts hydrate exact evidence
+	// instead of a seconds-stale snapshot. Writes are fire-and-logged:
+	// memory stays authoritative, a dead Redis never blocks traffic.
+	store StateWriter
+}
+
+// StateWriter is the minimal persistence surface the engine needs.
+type StateWriter interface {
+	WriteHealthFail(upstream string, fails int, coolingUntil time.Time, ttl time.Duration)
+	WriteHealthSuccess(upstream string)
+	WriteStickyHome(seed uint64, upstream string, ttl time.Duration)
+	WriteStickyBetray(seed uint64, upstream string, expiresAt time.Time, ttl time.Duration)
+	WriteStickyForgive(seed uint64, upstream string, ttl time.Duration)
+	WriteStats(upstream string, sr, ttft float64, n uint64, lastObs time.Time, ttl time.Duration)
 }
 
 func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *metrics.Registry, log *slog.Logger) *Engine {
@@ -116,30 +131,53 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
+	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log}
+	return eng
 }
 
 func (e *Engine) Health() *Health { return e.health }
 
-// StateSnapshot bundles the three evidence stores for persistence.
-func (e *Engine) StateSnapshot() (health interface{}, sticky interface{}, stats interface{}) {
-	now := time.Now()
-	return e.health.Export(now), e.sticky.Export(now), e.stats.Export(now)
+// SetStateWriter attaches the write-through persistence target.
+func (e *Engine) SetStateWriter(w StateWriter) { e.store = w }
+
+// StateReader is what hydration needs from the persistence backend.
+type StateReader interface {
+	HealthScan() ([]HealthExport, error)
+	StickyScan() ([]StickyExport, error)
+	StatsScanAll() ([]StatsExport, error)
 }
 
-// RestoreState hydrates the evidence stores from a previous snapshot.
-func (e *Engine) RestoreState(health interface{}, sticky interface{}, stats interface{}) {
+// HydrateFrom loads live persisted state into memory at startup. Returns the
+// number of entries restored across all stores.
+func (e *Engine) HydrateFrom(r StateReader) int {
 	now := time.Now()
-	if h, ok := health.([]HealthExport); ok {
-		e.health.Import(h, now)
+	total := 0
+	if items, err := r.HealthScan(); err == nil && len(items) > 0 {
+		e.health.Import(items, now)
+		total += len(items)
 	}
-	if s, ok := sticky.([]StickyExport); ok {
-		e.sticky.Import(s, now)
+	if items, err := r.StickyScan(); err == nil && len(items) > 0 {
+		e.sticky.Import(items, now)
+		total += len(items)
 	}
-	if s2, ok := stats.([]StatsExport); ok {
-		e.stats.Import(s2, now)
+	if items, err := r.StatsScanAll(); err == nil && len(items) > 0 {
+		e.stats.Import(items, now)
+		total += len(items)
 	}
+	return total
 }
+
+// failTTL is how long health evidence may idle in Redis before expiring.
+func (e *Engine) failTTL() time.Duration {
+	if d := e.cfg.CooldownMax.D() * 4; d > 30*time.Minute {
+		return d
+	}
+	return 30 * time.Minute
+}
+
+// statsTTL bounds how long measured evidence may idle in Redis.
+func (e *Engine) statsTTL() time.Duration { return 24 * time.Hour }
+
 
 // ServeHTTP handles POST /v1/chat/completions.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +257,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.stats.Observe(cand.up.Name, false, 0)
 			}
 		}
+		if e.store != nil {
+			if sr, ttft := e.stats.scoreAt(cand.up.Name, time.Now()); sr != 1 || ttft != 0 {
+				e.store.WriteStats(cand.up.Name, sr, ttft, 0, time.Now(), e.statsTTL())
+			}
+		}
 		// refresh evidence gauges for EVERY upstream on each hop — a suppressed
 		// upstream has no hops of its own, and per-hop-only refresh would freeze
 		// its decaying score at the last observed value forever
@@ -262,12 +305,18 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				// the next plan, and every single user request would pay the
 				// full pre-output window discovering it is still dead.
 				cooldown := e.health.Fail(cand.up.Name, time.Now())
+				if e.store != nil {
+					e.store.WriteHealthFail(cand.up.Name, 0, time.Now().Add(cooldown), e.failTTL())
+				}
 				e.log.Warn("probe hop failed, re-cooling",
 					"upstream", cand.up.Name, "outcome", outcome.String(),
 					"status", status, "cooldown", cooldown, "err", err)
 			}
 		case outcome == outcomeDelivered:
 			e.health.Success(cand.up.Name)
+			if e.store != nil {
+				e.store.WriteHealthSuccess(cand.up.Name)
+			}
 		case outcome == outcomeClientGone || skipCooldown:
 			// inconclusive for health purposes — but if this hop was the
 			// singleflight revalidation probe, release the probe slot so the
@@ -276,7 +325,11 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.log.Info("hop not counted against upstream",
 				"upstream", cand.up.Name, "outcome", outcome.String(), "status", status)
 		default:
-			cooldown := e.health.Fail(cand.up.Name, time.Now())
+			now := time.Now()
+			cooldown := e.health.Fail(cand.up.Name, now)
+			if e.store != nil {
+				e.store.WriteHealthFail(cand.up.Name, 0, now.Add(cooldown), e.failTTL())
+			}
 			e.log.Warn("hop failed",
 				"upstream", cand.up.Name, "model", cand.target.Model,
 				"outcome", outcome.String(), "status", status,
@@ -289,16 +342,26 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// same order prove the migration happened.
 		if seed != 0 && outcome != outcomeDelivered && outcome != outcomeClientGone &&
 			!requestFault(status) && status != http.StatusTooManyRequests {
-			e.sticky.betray(seed, cand.up.Name, time.Now())
+			now := time.Now()
+			e.sticky.betray(seed, cand.up.Name, now)
+			if e.store != nil {
+				e.store.WriteStickyBetray(seed, cand.up.Name, now.Add(e.cfg.StickyTTL.D()), e.cfg.StickyTTL.D())
+			}
 		}
 		if outcome == outcomeDelivered {
 			e.sticky.forgive(seed, cand.up.Name)
+			if e.store != nil {
+				e.store.WriteStickyForgive(seed, cand.up.Name, e.cfg.StickyTTL.D())
+			}
 		}
 
 		switch outcome {
 		case outcomeDelivered:
 			if e.cfg.StickyTTL.D() > 0 {
 				e.sticky.record(seed, cand.up.Name, time.Now())
+				if e.store != nil {
+					e.store.WriteStickyHome(seed, cand.up.Name, e.cfg.StickyTTL.D())
+				}
 			}
 			e.metrics.Inc("failover_requests_total", "Requests by result",
 				"model", meta.Model, "result", "delivered")

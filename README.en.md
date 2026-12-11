@@ -134,18 +134,17 @@ traffic back on merit.
 ## State persistence (optional)
 
 With `redis_url` set, cooldown state, sticky session memory and measured
-evidence are snapshotted into Redis every few seconds and hydrated back at
-startup — rolling deploys no longer mean a conservatively routed warm-up.
-Design boundaries:
+evidence are **written through to Redis on every mutation** — no snapshot
+window — and hydrated from live keys at startup. Rolling deploys lose
+nothing. Design boundaries:
 
-- **Memory stays authoritative**: the hot path never blocks on Redis; a Redis
-  outage just reverts to pure in-memory operation
-- **Single-instance semantics**: this is cold backup for the relay deployment
-  shape, not multi-instance sync — two gateways sharing one Redis merely
-  overwrite each other
-- **One reconnect retry** on transport failure, no further entanglement
-- Cooldown milliseconds degrade across the flush interval, but **fail counts
-  and success-rate evidence are durable** — and those drive routing
+- **Memory stays authoritative**: reads never hit Redis; writes are
+  fire-and-log, so a Redis outage degrades persistence, never traffic
+- **Single-instance semantics**: sharing one Redis across instances naturally
+  syncs cooldowns/affinity/evidence, though the revalidation slot remains
+  per-instance
+- **Hydration is exact**: sticky TTLs restore from the keys' own TTL,
+  betrayal entries from absolute expiry timestamps
 
 ## Error hygiene
 
