@@ -99,6 +99,12 @@ B 优先级 2、成功率 80% → A=3.6 < B=3.6+，**B 接单**。便宜层必�
 用户不再为静态排序盲区反复白付首字窗。观测面：`failover_upstream_success_rate` /
 `failover_upstream_ttft_seconds`（`/metrics` gauge）。
 
+## 管理面板
+
+`admin/` 目录是一个独立的 React+Vite 前端（深色运营仪表板）：上游健康/成功率卡片、
+模型路由实时排序、SSE 跳决策事件流、粘性会话表。`npm run build` 出静态文件后可托管在任意源——
+`/admin/api/*` 已开 CORS，master_key 鉴权不变。
+
 ## 状态持久化（可选）
 
 `redis_url` 非空时，冷却状态、会话粘性记忆和测量证据**每次变更实时写入 Redis**（透写非快照），

@@ -20,6 +20,22 @@ import (
 // the trust boundary has no business reading.
 func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.Handler {
 	mux := http.NewServeMux()
+	// CORS: the admin dashboard is a separate web app, so browsers need
+	// explicit permission for cross-origin calls. Scoped to admin/ops GET
+	// endpoints only — the completions path stays same-organization and
+	// master_key still guards everything, so this widens nothing.
+	cors := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			next(w, r)
+		}
+	}
 	mux.HandleFunc("POST /v1/chat/completions", eng.ServeHTTP)
 	guard := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +66,7 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		}
 		writeJSON(w, http.StatusOK, out)
 	}))
-	mux.HandleFunc("GET /healthz", guard(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /healthz", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		states := eng.Health().Snapshot(time.Now())
 		for _, u := range cfg.Upstreams {
 			if _, known := states[u.Name]; !known {
@@ -61,27 +77,36 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 			"status":    "ok",
 			"upstreams": states,
 		})
-	}))
+	})))
 	mux.HandleFunc("GET /metrics", guard(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		reg.WriteProm(w)
 	}))
 
+	// preflight answers for the admin subtree: Go's method patterns don't
+	// match OPTIONS, so browsers' CORS probes need their own registration
+	mux.HandleFunc("OPTIONS /admin/api/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	// admin API: structured projections for the dashboard frontend
-	mux.HandleFunc("GET /admin/api/upstreams", guard(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /admin/api/upstreams", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"upstreams": eng.AdminUpstreams()})
-	}))
-	mux.HandleFunc("GET /admin/api/models", guard(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("GET /admin/api/models", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"models": eng.AdminModels()})
-	}))
-	mux.HandleFunc("GET /admin/api/sticky", guard(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("GET /admin/api/sticky", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"sticky": eng.AdminSticky()})
-	}))
-	mux.HandleFunc("GET /admin/api/events", guard(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("GET /admin/api/events", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": eng.Events().Recent(200)})
-	}))
+	})))
 	// live event stream (SSE) for the dashboard
-	mux.HandleFunc("GET /admin/api/events/stream", guard(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /admin/api/events/stream", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
@@ -110,7 +135,7 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 				flusher.Flush()
 			}
 		}
-	}))
+	})))
 	return mux
 }
 
