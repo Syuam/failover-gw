@@ -404,3 +404,82 @@ func TestSlowUpstreamNotKilledWithOverride(t *testing.T) {
 		t.Fatalf("no failover should have happened, b calls = %d", bCalls.Load())
 	}
 }
+
+
+func TestAdaptiveTieOrdering(t *testing.T) {
+	// two upstreams at the SAME priority; a silently dies half the time
+	var aCalls, bCalls atomic.Int32
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := aCalls.Add(1)
+		if n%2 == 1 {
+			// odd hits: die silent — no bytes at all
+			time.Sleep(1500 * time.Millisecond)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"flaky-ok\"},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer flaky.Close()
+	stable := sseUpstream(t, &bCalls, "stable-ok")
+	defer stable.Close()
+
+	cfg := &config.Config{
+		Window:          config.Duration(300 * time.Millisecond),
+		NonStreamWindow: config.Duration(time.Second),
+		OrderTimeout:    config.Duration(10 * time.Second),
+		CooldownBase:    config.Duration(50 * time.Millisecond),
+		CooldownMax:     config.Duration(100 * time.Millisecond),
+		Upstreams: []config.Upstream{
+			{Name: "aaa-flaky", Kind: "openai", BaseURL: flaky.URL},
+			{Name: "zzz-stable", Kind: "openai", BaseURL: stable.URL},
+		},
+		Models: map[string][]config.Target{
+			"m": {
+				{Upstream: "aaa-flaky", Model: "x", Priority: 5},
+				{Upstream: "zzz-stable", Model: "x", Priority: 5},
+			},
+		},
+	}
+	eng := newTestEngine(t, cfg)
+
+	// drive several requests; initially ties break by name (aaa first),
+	// after evidence accumulates zzz-stable must take over tie leadership
+	orderFlips := 0
+	lastFirst := ""
+	for i := 0; i < 8; i++ {
+		order := eng.plan(cfg.Targets("m"))
+		if len(order) > 0 {
+			first := order[0].up.Name
+			if lastFirst != "" && first != lastFirst {
+				orderFlips++
+			}
+			lastFirst = first
+		}
+		rec := doRequest(t, eng, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d failed: %d", i, rec.Code)
+		}
+		time.Sleep(120 * time.Millisecond) // let cooldowns lapse so both stay candidates
+	}
+	finalOrder := eng.plan(cfg.Targets("m"))
+	if finalOrder[0].up.Name != "zzz-stable" {
+		t.Fatalf("measured-reliable upstream should lead the tie, got %q first", finalOrder[0].up.Name)
+	}
+}
+
+func TestPriorityTiersNeverCrossed(t *testing.T) {
+	// even with terrible measured stats, a high-priority upstream keeps its
+	// tier position against a low-priority one
+	cfg := testConfig(t, "http://a", "http://b", time.Second, time.Second)
+	eng := newTestEngine(t, cfg)
+	for i := 0; i < 6; i++ {
+		eng.stats.Observe("a", false, 0) // a is measurably horrible
+		eng.stats.Observe("b", true, 0.1)
+	}
+	order := eng.plan(cfg.Targets("m"))
+	if order[0].up.Name != "a" {
+		t.Fatalf("priority tier must dominate measurement: got %q first", order[0].up.Name)
+	}
+}

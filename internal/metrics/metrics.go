@@ -19,6 +19,7 @@ type counter struct {
 	labels []string
 	help   string
 	value  float64
+	gauge  bool
 }
 
 func New() *Registry {
@@ -45,11 +46,29 @@ func (r *Registry) Add(name, help string, v float64, labels ...string) {
 	c.value += v
 }
 
+// SetGauge sets an absolute value (for observations like latency or ratios,
+// as opposed to monotonically increasing counters).
+func (r *Registry) SetGauge(name, help string, v float64, labels ...string) {
+	if len(labels)%2 != 0 {
+		labels = labels[:len(labels)-1]
+	}
+	key := name + "\x00" + joinLabels(labels)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.counters[key]
+	if !ok {
+		c = &counter{name: name, labels: append([]string(nil), labels...), help: help, gauge: true}
+		r.counters[key] = c
+	}
+	c.value = v
+	c.gauge = true
+}
+
 func (r *Registry) WriteProm(w io.Writer) {
 	r.mu.Lock()
 	list := make([]counter, 0, len(r.counters))
 	for _, c := range r.counters {
-		list = append(list, counter{name: c.name, labels: append([]string(nil), c.labels...), help: c.help, value: c.value})
+		list = append(list, counter{name: c.name, labels: append([]string(nil), c.labels...), help: c.help, value: c.value, gauge: c.gauge})
 	}
 	r.mu.Unlock()
 	sort.Slice(list, func(i, j int) bool {
@@ -61,7 +80,11 @@ func (r *Registry) WriteProm(w io.Writer) {
 	seenHelp := map[string]bool{}
 	for _, c := range list {
 		if !seenHelp[c.name] {
-			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", c.name, c.help, c.name)
+			typ := "counter"
+			if c.gauge {
+				typ = "gauge"
+			}
+			fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", c.name, c.help, c.name, typ)
 			seenHelp[c.name] = true
 		}
 		fmt.Fprintf(w, "%s%s %g\n", c.name, renderLabels(c.labels), c.value)

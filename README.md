@@ -57,6 +57,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"my-model","stream":true,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
+## 测量驱动的同层排序
+
+配置里的 priority 是成本/质量分层，**永不跨越**；但同优先级的候选之间，网关按实测证据排序：
+每个上游的交付成功率（EWMA）和首字耗时被持续记录，长期爱静默死亡的会让位给稳定的，
+用户不再为静态排序盲区反复白付首字窗。观测面：`failover_upstream_success_rate` /
+`failover_upstream_ttft_seconds`（`/metrics` gauge）。
+
 ## 接口
 
 | 方法 | 路径 | 用途 |

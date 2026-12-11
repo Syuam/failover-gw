@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -87,6 +88,7 @@ type Engine struct {
 	client  *http.Client
 	health  *Health
 	metrics *metrics.Registry
+	stats   *upstreamStats
 	log     *slog.Logger
 }
 
@@ -106,7 +108,7 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, log: log}
+	return &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(), log: log}
 }
 
 func (e *Engine) Health() *Health { return e.health }
@@ -164,6 +166,25 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			lastStatus = status
 		}
 		elapsed := time.Since(hopStart)
+		// measurement-driven ordering evidence: delivered hops count as
+		// success with their time-to-first-byte; judged failures count as
+		// failure. Inconclusive outcomes (client gone, request faults, 429)
+		// teach nothing about the upstream and are excluded.
+		switch outcome {
+		case outcomeDelivered:
+			e.stats.Observe(cand.up.Name, true, elapsed.Seconds())
+		case outcomeWindow, outcomeEmpty, outcomeError:
+			if !requestFault(status) && status != http.StatusTooManyRequests {
+				e.stats.Observe(cand.up.Name, false, 0)
+			}
+		}
+		e.metrics.SetGauge("failover_upstream_success_rate", "EWMA delivery success rate per upstream",
+			func() float64 { sr, _ := e.stats.score(cand.up.Name); return sr }(), "upstream", cand.up.Name)
+		if sr, ttft := e.stats.score(cand.up.Name); outcome == outcomeDelivered {
+			_ = sr
+			e.metrics.SetGauge("failover_upstream_ttft_seconds", "EWMA seconds to first effective byte",
+				ttft, "upstream", cand.up.Name)
+		}
 		e.metrics.Inc("failover_hops_total", "Hops by outcome",
 			"upstream", cand.up.Name, "outcome", outcome.String())
 		e.metrics.Add("failover_hop_duration_seconds_sum", "Sum of hop durations",
@@ -280,6 +301,10 @@ func (e *Engine) authorized(r *http.Request) bool {
 
 // plan orders candidates: healthy first, then (only when every candidate is
 // cooling) one fail-open probe per candidate, in the same priority order.
+// Inside one priority tier, measured evidence reorders candidates: the
+// upstream with the better long-memory success rate — then the faster first
+// byte — goes first. Tiers are never crossed: priority is an operator's
+// cost/quality decision, measurement only breaks ties within it.
 func (e *Engine) plan(targets []config.Target) []candidate {
 	now := time.Now()
 	var healthy, all []candidate
@@ -294,13 +319,21 @@ func (e *Engine) plan(targets []config.Target) []candidate {
 			healthy = append(healthy, c)
 		}
 	}
-	if len(healthy) > 0 {
-		return healthy
+	order := healthy
+	if len(healthy) == 0 {
+		for i := range all {
+			all[i].probe = true
+		}
+		order = all
 	}
-	for i := range all {
-		all[i].probe = true
-	}
-	return all
+	sort.SliceStable(order, func(i, j int) bool {
+		pi, pj := order[i].target.Priority, order[j].target.Priority
+		if pi != pj {
+			return pi > pj
+		}
+		return e.stats.betterThan(order[i].up.Name, order[j].up.Name)
+	})
+	return order
 }
 
 func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
