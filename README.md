@@ -69,6 +69,25 @@ See `config.example.yaml`. `${ENV}` references are expanded.
 | `upstreams[]` | — | `name`, `kind` (`openai` for now), `base_url`, `api_key`, `headers` |
 | `models{}` | — | client model → ordered `{upstream, model, priority, weight}` |
 
+## Deploy
+
+```bash
+sudo install -m 755 failoverd /usr/local/bin/failoverd
+sudo install -d /etc/failover-gw
+sudo install -m 600 config.yaml /etc/failover-gw/config.yaml
+sudo install -m 600 /dev/null /etc/failover-gw/env   # API keys as KEY=value
+sudo install -m 644 deploy/failover-gw.service /etc/systemd/system/
+sudo systemctl enable --now failover-gw
+```
+
+Docker: `docker run -p 8080:8080 -v $PWD/config.yaml:/config.yaml:ro -e PRIMARY_API_KEY ghcr.io/OWNER/failover-gw:latest`
+(the image entrypoint reads `/config.yaml`; override with `-config`).
+
+Validate a config without starting the server: `failoverd -config config.yaml -check`.
+
+Responses carry `X-Failover-Upstream` (the provider that served them); a final
+502 carries `X-Failover-Attempts` (how many hops were tried).
+
 ## Metrics
 
 ```
@@ -81,6 +100,7 @@ failover_hop_duration_seconds_count{upstream}
 ## Status
 
 - MVP: OpenAI-compatible upstreams, chat completions, stream + non-stream.
+- `-version` prints the build; `-check` validates a config and exits.
 - Planned: Anthropic and Gemini native upstreams, multi-key pools, config hot
   reload, admin API, per-model window overrides.
 

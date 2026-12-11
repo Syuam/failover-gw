@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,12 +16,20 @@ import (
 	"github.com/yourorg/failover-gw/internal/failover"
 	"github.com/yourorg/failover-gw/internal/metrics"
 	"github.com/yourorg/failover-gw/internal/server"
+	"github.com/yourorg/failover-gw/internal/version"
 )
 
 func main() {
 	configPath := flag.String("config", envOr("GATEWAY_CONFIG", "config.yaml"), "path to config.yaml")
 	listen := flag.String("listen", "", "override listen address")
+	check := flag.Bool("check", false, "validate the config and exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String())
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
@@ -32,6 +41,13 @@ func main() {
 	}
 	if *listen != "" {
 		cfg.Listen = *listen
+	}
+	if *check {
+		logger.Info("config ok",
+			"path", *configPath, "listen", cfg.Listen,
+			"upstreams", len(cfg.Upstreams), "models", len(cfg.Models),
+			"window", cfg.Window.D())
+		return
 	}
 
 	health := failover.NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D())

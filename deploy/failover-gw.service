@@ -1,0 +1,20 @@
+[Unit]
+Description=failover-gw (LLM upstream failover gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/failoverd -config /etc/failover-gw/config.yaml
+EnvironmentFile=-/etc/failover-gw/env
+User=failover
+Group=failover
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

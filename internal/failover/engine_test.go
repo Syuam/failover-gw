@@ -226,3 +226,17 @@ func TestCredentialFaultCoolsUpstream(t *testing.T) {
 		t.Fatalf("healthy upstream calls = %d, want 2", bCalls.Load())
 	}
 }
+
+func TestUpstreamHeader(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := stallUpstream(t, &aCalls)
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "hello")
+	defer b.Close()
+
+	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, 100*time.Millisecond, time.Second))
+	rec := doRequest(t, eng, true)
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("X-Failover-Upstream = %q, want b", got)
+	}
+}

@@ -1,0 +1,35 @@
+version: 2
+
+project_name: failover-gw
+
+builds:
+  - id: failoverd
+    main: ./cmd/failoverd
+    binary: failoverd
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w
+      - -X github.com/yourorg/failover-gw/internal/version.Version={{.Version}}
+      - -X github.com/yourorg/failover-gw/internal/version.Commit={{.Commit}}
+      - -X github.com/yourorg/failover-gw/internal/version.Date={{.Date}}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

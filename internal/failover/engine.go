@@ -125,6 +125,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	var lastErr error
+	attempts := 0
 	for _, cand := range order {
 		if r.Context().Err() != nil {
 			return
@@ -134,6 +135,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		budget := min(window, remaining)
+		attempts++
 		hopStart := time.Now()
 		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
 		elapsed := time.Since(hopStart)
@@ -189,6 +191,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if lastErr != nil {
 		e.log.Error("order failed", "model", meta.Model, "elapsed", time.Since(start), "err", lastErr)
 	}
+	w.Header().Set("X-Failover-Attempts", strconv.Itoa(attempts))
 	writeError(w, http.StatusBadGateway, "all upstreams failed")
 }
 
@@ -304,6 +307,7 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, body io.Re
 				case SniffEffective:
 					committed = true
 					timer.Stop()
+					w.Header().Set("X-Failover-Upstream", cand.up.Name)
 					writeSSEHeaders(w)
 					if _, err := w.Write(pending.Bytes()); err != nil {
 						return outcomeClientGone, 0, err
@@ -366,6 +370,7 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, body io
 	if !EffectiveBody(respBody) {
 		return outcomeEmpty, 0, errors.New("empty completion body")
 	}
+	w.Header().Set("X-Failover-Upstream", cand.up.Name)
 	writeJSONHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(respBody); err != nil {
