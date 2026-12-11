@@ -407,17 +407,51 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "model not configured")
 		return
 	}
-	// key-scoped pool carving: a key bound to specific upstreams may only
-	// ever consume those — failover cannot escape the binding boundary
+	// key scoping, three layers applied in order:
+	//   1. model gate — keys with a models table may only call listed models
+	//   2. upstream bindings — global pool carve for this key
+	//   3. per-model carve — upstream subset + priority override for exactly
+	//      this model, letting one key hold different failover chains per model
 	if callerID != "" {
-		if k, ok := e.keys.Get(callerID); ok && len(k.Bindings) > 0 {
-			scoped := targets[:0]
-			for _, t := range targets {
-				if k.allows(t.Upstream) {
-					scoped = append(scoped, t)
+		if k, ok := e.keys.Get(callerID); ok {
+			if !k.allowsModel(meta.Model) {
+				writeError(w, http.StatusForbidden, "model not available for this key")
+				return
+			}
+			if len(k.Bindings) > 0 {
+				scoped := targets[:0]
+				for _, t := range targets {
+					if k.allows(t.Upstream) {
+						scoped = append(scoped, t)
+					}
+				}
+				targets = scoped
+			}
+			if scope, has := k.scopeFor(meta.Model); has {
+				if len(scope.Upstreams) > 0 {
+					allowed := map[string]bool{}
+					for _, u := range scope.Upstreams {
+						allowed[u] = true
+					}
+					scoped := targets[:0]
+					for _, t := range targets {
+						if allowed[t.Upstream] {
+							scoped = append(scoped, t)
+						}
+					}
+					targets = scoped
+				}
+				if len(scope.PriorityOverride) > 0 {
+					overridden := make([]config.Target, 0, len(targets))
+					for _, t := range targets {
+						if p, ok := scope.PriorityOverride[t.Upstream]; ok {
+							t.Priority = p
+						}
+						overridden = append(overridden, t)
+					}
+					targets = overridden
 				}
 			}
-			targets = scoped
 			if len(targets) == 0 {
 				writeError(w, http.StatusForbidden, "no upstream available for this key on this model")
 				return

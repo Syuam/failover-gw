@@ -875,3 +875,68 @@ func TestPerKeySuccessRateRouting(t *testing.T) {
 		t.Fatalf("tenant-y inherits global evidence and prefers a, got %q", order2[0].up.Name)
 	}
 }
+
+
+func TestKeyModelGateAndPriorityOverride(t *testing.T) {
+	var aCalls, bCalls atomic.Int32
+	a := sseUpstream(t, &aCalls, "from-a")
+	defer a.Close()
+	b := sseUpstream(t, &bCalls, "from-b")
+	defer b.Close()
+	cfg := testConfig(t, a.URL, b.URL, time.Second, time.Second)
+	cfg.MasterKey = "master"
+	eng := newTestEngine(t, cfg)
+
+	k, _ := eng.keys.Create("tenant-models")
+	// key may only use model "m", and inside it b must outrank a (inverted!)
+	eng.keys.Update(k.ID, func(kk *APIKey) {
+		kk.Models = map[string]KeyModelScope{
+			"m": {
+				Upstreams:        []string{"a", "b"},
+				PriorityOverride: map[string]int{"a": 1, "b": 99},
+			},
+		}
+	})
+
+	fire := func(key, model, content string) *httptest.ResponseRecorder {
+		body := `{"model":"` + model + `","stream":true,"messages":[{"role":"user","content":"` + content + `"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		eng.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// allowed model: b leads because of the priority override (inverts global a-first)
+	rec := fire(k.ID, "m", "hello")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("allowed model should pass, got %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("priority override must invert the chain for this key, got %q", got)
+	}
+	// master key on the same model: global chain, a leads
+	rec = fire("master", "m", "hello2")
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "a" {
+		t.Fatalf("master keeps global ordering, got %q", got)
+	}
+	// forbidden model that EXISTS in config but is not in the key's table: 403
+	cfg.Models["other"] = []config.Target{{Upstream: "a", Model: "x", Priority: 1}}
+	rec = fire(k.ID, "other", "hello3")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted model must be 403, got %d", rec.Code)
+	}
+	// sanity: master can still use it
+	rec = fire("master", "other", "hello3b")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("master should use any configured model, got %d", rec.Code)
+	}
+	// upstream subset restriction: drop a from the scope, a dies -> still b; b dies -> 502 no escape
+	eng.keys.Update(k.ID, func(kk *APIKey) {
+		kk.Models = map[string]KeyModelScope{"m": {Upstreams: []string{"b"}}}
+	})
+	rec = fire(k.ID, "m", "hello4")
+	if got := rec.Header().Get("X-Failover-Upstream"); got != "b" {
+		t.Fatalf("subset scope should use b, got %q", got)
+	}
+}

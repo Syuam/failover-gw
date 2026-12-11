@@ -1,16 +1,18 @@
 import { useState } from 'react'
-import type { APIKeyItem, Upstream } from '../types'
+import type { APIKeyItem, Upstream, ModelRoute, KeyModelScope } from '../types'
+import KeyModelEditor from './KeyModelEditor'
 import type { ConnConfig } from '../api'
 
 interface Props {
   conn: ConnConfig
   keys: APIKeyItem[]
   upstreams: Upstream[]
+  modelRoutes: ModelRoute[]
   onChanged: () => void
 }
 
 // key 管理面板：创建/中文备注/启停/绑定上游（多对多）/删除
-export default function KeysPanel({ conn, keys, upstreams, onChanged }: Props) {
+export default function KeysPanel({ conn, keys, upstreams, modelRoutes, onChanged }: Props) {
   const [newName, setNewName] = useState('')
   const [created, setCreated] = useState<APIKeyItem | null>(null)
   const [busy, setBusy] = useState(false)
@@ -104,7 +106,7 @@ export default function KeysPanel({ conn, keys, upstreams, onChanged }: Props) {
       {err && <div className="alert">{err}</div>}
       <table>
         <thead>
-          <tr><th>备注</th><th>key</th><th>状态</th><th>绑定上游（勾选=限定池）</th><th>操作</th></tr>
+          <tr><th>备注</th><th>key</th><th>状态</th><th>绑定上游（勾选=限定池）</th><th>模型</th><th>操作</th></tr>
         </thead>
         <tbody>
           {keys.map((k) => (
@@ -141,6 +143,14 @@ export default function KeysPanel({ conn, keys, upstreams, onChanged }: Props) {
                 {k.bindings.length === 0 && <span className="dim">（全池）</span>}
               </td>
               <td>
+                <KeyModelEditor
+                  k={k}
+                  modelRoutes={modelRoutes}
+                  busy={busy}
+                  onSave={(models: Record<string, KeyModelScope>) => update(k.full_id || k.id, { models })}
+                />
+              </td>
+              <td>
                 <button className="btn small danger" disabled={busy} onClick={() => remove(k.full_id || k.id, k.name)}>
                   删除
                 </button>
@@ -148,7 +158,7 @@ export default function KeysPanel({ conn, keys, upstreams, onChanged }: Props) {
             </tr>
           ))}
           {keys.length === 0 && (
-            <tr><td colSpan={5} className="empty">还没有 key——创建第一把开始分发</td></tr>
+            <tr><td colSpan={6} className="empty">还没有 key——创建第一把开始分发</td></tr>
           )}
         </tbody>
       </table>

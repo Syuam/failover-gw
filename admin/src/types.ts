@@ -42,11 +42,17 @@ export interface HopEvent {
   req?: string
 }
 
+export interface KeyModelScope {
+  upstreams?: string[]
+  priority_override?: Record<string, number>
+}
+
 export interface APIKeyItem {
   id: string // 完整 token（admin 接口本身有 master key 鉴权，掩码只是展示层的事）
   name: string
   disabled: boolean
   bindings: string[]
+  models?: Record<string, KeyModelScope>
   created_at: string
   full_id?: string // 创建瞬间回填，与 id 相同，语义标注用
 }

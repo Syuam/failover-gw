@@ -114,7 +114,7 @@ export default function App() {
           <TrafficShare series={series} upstreamNames={upstreams.map((u) => u.name)} />
         </div>
       </section>
-      <KeysPanel conn={conn} keys={keys} upstreams={upstreams} onChanged={poll} />
+      <KeysPanel conn={conn} keys={keys} upstreams={upstreams} modelRoutes={models} onChanged={poll} />
       <MatrixPanel rows={matrix} />
       <div className="grid2">
         <ModelRoutes items={models} />

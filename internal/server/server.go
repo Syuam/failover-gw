@@ -114,10 +114,11 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 	})))
 	mux.HandleFunc("POST /admin/api/keys/update", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			ID       string   `json:"id"`
-			Name     *string  `json:"name"`
-			Disabled *bool    `json:"disabled"`
-			Bindings []string `json:"bindings"`
+			ID       string                           `json:"id"`
+			Name     *string                          `json:"name"`
+			Disabled *bool                            `json:"disabled"`
+			Bindings []string                         `json:"bindings"`
+			Models   map[string]failover.KeyModelScope `json:"models"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
@@ -132,6 +133,9 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 			}
 			if in.Bindings != nil {
 				k.Bindings = in.Bindings
+			}
+			if in.Models != nil {
+				k.Models = in.Models
 			}
 		})
 		if !ok {
@@ -243,6 +247,7 @@ func keyList(eng *failover.Engine) []map[string]any {
 			"name":       k.Name,
 			"disabled":   k.Disabled,
 			"bindings":   k.Bindings,
+			"models":     k.Models,
 			"created_at": k.CreatedAt,
 		})
 	}
