@@ -1,5 +1,7 @@
 # failover-gw
 
+[English](README.md) | [中文](README.zh-CN.md)
+
 [![CI](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml/badge.svg)](https://github.com/Syuam/failover-gw/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
@@ -83,7 +85,7 @@ sudo install -m 644 deploy/failover-gw.service /etc/systemd/system/
 sudo systemctl enable --now failover-gw
 ```
 
-Docker: `docker run -p 8080:8080 -v $PWD/config.yaml:/config.yaml:ro -e PRIMARY_API_KEY ghcr.io/OWNER/failover-gw:latest`
+Docker: `docker run -p 8080:8080 -v $PWD/config.yaml:/config.yaml:ro -e PRIMARY_API_KEY ghcr.io/syuam/failover-gw:latest`
 (the image entrypoint reads `/config.yaml`; override with `-config`).
 
 Validate a config without starting the server: `failoverd -config config.yaml -check`.
@@ -107,8 +109,8 @@ failover_hop_duration_seconds_count{upstream}
   SSE back). Requests carrying tools, tool_calls, `tool` messages or images are
   rejected with 400 until the full converter lands.
 - `-version` prints the build; `-check` validates a config and exits.
-- Planned: Anthropic and Gemini native upstreams, multi-key pools, config hot
-  reload, admin API, per-model window overrides.
+- Planned: Gemini native upstreams, Anthropic tools/tool_calls conversion,
+  multi-key pools, config hot reload, admin API, per-model window overrides.
 
 ## License
 
