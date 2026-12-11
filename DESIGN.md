@@ -49,7 +49,7 @@ closes must not hang the client.
 | Failure | Cooldown? | Next hop? |
 |---|---|---|
 | connection error, timeout, 5xx | yes | yes |
-| 429 | no (backoff 0.8s/1.6s, same hop) | after retries |
+| 429 | no (backoff 0.8s/1.6s, same hop; `Retry-After` honored unless >8s) | after retries |
 | 400/404/409/413/415/422 | no — the request is bad, not the upstream | yes |
 | 401/402/403 | yes — credential/quota fault | yes |
 | window expired, empty stream/body | yes | yes |
@@ -59,16 +59,22 @@ closes must not hang the client.
 
 Cooldown is per upstream, exponential from `cooldown_base` to `cooldown_max`
 (30s → 2m by default). A delivered hop clears the record. When every candidate
-is cooling the gateway probes them once (fail-open) rather than failing
-instantly; probe results do not update health.
+is cooling the gateway probes them once (fail-open / half-open) rather than
+failing instantly, and a failed probe re-cools the upstream with the same
+escalating backoff. Revalidation after cooldown expiry is singleflight: at
+most one in-flight request may try the recovering upstream. There is no
+background health checker — probes burn tokens, so recovery is discovered by
+real traffic only.
 
 ## Budgets
 
-- `window`: per hop, before the first effective frame.
+- `window`: per hop, before the first effective frame. It is a hard budget —
+  role frames, reasoning tokens and keepalives do not extend it.
 - `order_timeout`: whole request; each hop's window is clipped to the remaining
   budget.
-- After commit the request is bounded only by the upstream stream and the
-  client's connection.
+- `stall_timeout`: after commit, upstream inactivity watchdog. Any upstream
+  byte resets it; on expiry the upstream connection is cut so the client sees
+  the stream end instead of hanging forever.
 
 ## Concurrency
 
