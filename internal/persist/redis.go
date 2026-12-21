@@ -1,19 +1,10 @@
-// Package persist gives failover-gw optional Redis-backed state survival.
-//
-// Design: memory stays authoritative — the hot request path never blocks on
-// Redis. A flusher snapshots health/sticky/stats state every few seconds;
-// at startup the last snapshot is hydrated back. This is single-instance
-// semantics (the relay deployment shape): two gateways sharing one Redis
-// would merely overwrite each other, not synchronize. Redis being down is
-// fail-open — the gateway logs and continues purely in-memory.
-//
-// The client is a deliberately minimal RESP implementation instead of a
-// dependency: the project is dependency-light by design and the command
-// surface needed (SET with EX, GET, SCAN) is tiny.
+// Package persist stores key configuration locally in SQLite. Optional Redis
+// writes cover runtime evidence only; each instance reads its own memory.
 package persist
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -26,12 +17,13 @@ import (
 
 // Client is a minimal synchronous RESP client with a single connection.
 type Client struct {
-	mu   sync.Mutex
-	conn net.Conn
-	rw   *bufio.ReadWriter
-	addr string
-	pass string
-	db   int
+	mu     sync.Mutex
+	conn   net.Conn
+	rw     *bufio.ReadWriter
+	addr   string
+	secure bool
+	pass   string
+	db     int
 }
 
 // Dial connects to redis://[:password@]host[:port][/db].
@@ -43,10 +35,11 @@ func Dial(rawurl string) (*Client, error) {
 	if u.Scheme != "redis" && u.Scheme != "rediss" {
 		return nil, fmt.Errorf("unsupported scheme %q (want redis://)", u.Scheme)
 	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += ":6379"
+	port := u.Port()
+	if port == "" {
+		port = "6379"
 	}
+	host := net.JoinHostPort(u.Hostname(), port)
 	db := 0
 	if p := strings.TrimPrefix(u.Path, "/"); p != "" {
 		db, err = strconv.Atoi(p)
@@ -58,7 +51,7 @@ func Dial(rawurl string) (*Client, error) {
 	if u.User != nil && pass == "" {
 		pass = u.User.Username() // redis://password@host form
 	}
-	c := &Client{addr: host, pass: pass, db: db}
+	c := &Client{addr: host, secure: u.Scheme == "rediss", pass: pass, db: db}
 	if err := c.connect(); err != nil {
 		return nil, err
 	}
@@ -66,7 +59,14 @@ func Dial(rawurl string) (*Client, error) {
 }
 
 func (c *Client) connect() error {
-	conn, err := net.DialTimeout("tcp", c.addr, 3*time.Second)
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	var conn net.Conn
+	var err error
+	if c.secure {
+		conn, err = tls.DialWithDialer(dialer, "tcp", c.addr, &tls.Config{MinVersion: tls.VersionTLS12})
+	} else {
+		conn, err = dialer.Dial("tcp", c.addr)
+	}
 	if err != nil {
 		return err
 	}
@@ -89,6 +89,9 @@ func (c *Client) connect() error {
 
 // cmdLocked writes one command and reads its reply. Caller holds mu.
 func (c *Client) cmdLocked(args ...string) (any, error) {
+	if err := c.conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "*%d\r\n", len(args))
 	for _, a := range args {
@@ -160,6 +163,7 @@ func (c *Client) Do(args ...string) (any, error) {
 	v, err := c.cmdLocked(args...)
 	if err != nil && !strings.HasPrefix(err.Error(), "redis error:") {
 		// transport failure: single reconnect retry
+		c.conn.Close()
 		if cerr := c.connect(); cerr == nil {
 			v, err = c.cmdLocked(args...)
 		}

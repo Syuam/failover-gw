@@ -1,22 +1,15 @@
 package persist
 
 import (
-	"github.com/Syuam/failover-gw/internal/failover"
 	"encoding/json"
+	"errors"
+	"github.com/Syuam/failover-gw/internal/failover"
 	"strconv"
 	"time"
 )
 
-// Store is the Redis-native state backend: every mutation lands in Redis
-// immediately, every read hits Redis directly. There is no snapshot, no
-// hydration, no dual-write window — Redis IS the state. Two gateway
-// instances sharing one Redis share health, affinity and evidence for real,
-// and the singleflight revalidation slot is genuinely atomic across them
-// because slot acquisition is a Lua script, not a read-modify-write.
-//
-// Fail-open contract: every method returns (zero-value, false-ish, err) on
-// Redis failure and the engine falls back to treating upstreams as unknown —
-// never blocking traffic on a dead Redis.
+// Store exposes Redis operations. The engine hydrates runtime state once
+// at startup and writes changes via Writer, not a distributed cache.
 type Store struct {
 	c      *Client
 	prefix string
@@ -39,8 +32,8 @@ func (s *Store) key(parts ...string) string {
 
 type HealthState struct {
 	Fails      int   `json:"fails"`
-	UntilMs    int64 `json:"until_ms"`     // unix ms; cooling deadline
-	ProbeSince int64 `json:"probe_ms"`     // unix ms; revalidation slot holder timestamp
+	UntilMs    int64 `json:"until_ms"` // unix ms; cooling deadline
+	ProbeSince int64 `json:"probe_ms"` // unix ms; revalidation slot holder timestamp
 }
 
 func (s *Store) healthKey(upstream string) string { return s.key("health", upstream) }
@@ -251,10 +244,10 @@ func (s *Store) StickyUpdate(seed uint64, op, upstream string, expMs int64, ttl 
 // ---------------- measured evidence ----------------
 
 type StatsState struct {
-	SR       float64 `json:"sr"`
-	TTFT     float64 `json:"ttft"`
-	N        uint64  `json:"n"`
-	LastObs  int64   `json:"obs_ms"`
+	SR      float64 `json:"sr"`
+	TTFT    float64 `json:"ttft"`
+	N       uint64  `json:"n"`
+	LastObs int64   `json:"obs_ms"`
 }
 
 func (s *Store) statsKey(upstream string) string { return s.key("stats", upstream) }
@@ -294,7 +287,6 @@ func (s *Store) StatsScan() ([]string, error) {
 	}
 	return out, nil
 }
-
 
 // ---------------- hydration readers ----------------
 
@@ -386,24 +378,34 @@ func (s *Store) StatsScanAll() ([]failover.StatsExport, error) {
 	return out, nil
 }
 
-
-// KeysScan reads all persisted api keys for hydration.
-func (s *Store) KeysScan() ([]failover.KeyExport, error) {
+// LegacyKeys is used only by explicit offline migration. The old writer
+// omitted model scopes, so restored keys require review before activation.
+func (s *Store) LegacyKeys() ([]failover.APIKey, error) {
 	keys, err := s.c.Scan(s.key("key", "*"))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]failover.KeyExport, 0, len(keys))
-	for _, k := range keys {
-		raw, err := s.c.Get(k)
-		if err != nil || raw == "" {
+	var out []failover.APIKey
+	seen := map[string]bool{}
+	for _, key := range keys {
+		if seen[key] {
 			continue
 		}
-		var ex failover.KeyExport
-		if json.Unmarshal([]byte(raw), &ex) != nil {
-			continue
+		seen[key] = true // SCAN may repeat keys
+		raw, err := s.c.Get(key)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, ex)
+		var old struct {
+			ID, Name string
+			Bindings []string
+			Created  int64 `json:"created_at"`
+			Models   map[string]failover.KeyModelScope
+		}
+		if json.Unmarshal([]byte(raw), &old) != nil || old.ID == "" || key != s.key("key", old.ID) {
+			return nil, errors.New("invalid legacy key record")
+		}
+		out = append(out, failover.APIKey{ID: failover.KeyHandle(old.ID), Name: old.Name, Disabled: true, Bindings: old.Bindings, Models: old.Models, CreatedAt: time.Unix(old.Created, 0)})
 	}
 	return out, nil
 }

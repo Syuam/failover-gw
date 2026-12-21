@@ -38,6 +38,7 @@ func testConfig(t *testing.T, a, b string, streamWindow, nonStreamWindow time.Du
 
 func newTestEngine(t *testing.T, cfg *config.Config) *Engine {
 	t.Helper()
+	cfg.ExposeUpstream = true
 	client := &http.Client{Transport: &http.Transport{}}
 	return NewEngine(cfg, client, NewHealth(cfg.CooldownBase.D(), cfg.CooldownMax.D(), 10*time.Second), metrics.New(), nil)
 }
@@ -213,17 +214,17 @@ func TestCredentialFaultCoolsUpstream(t *testing.T) {
 	defer b.Close()
 
 	eng := newTestEngine(t, testConfig(t, a.URL, b.URL, time.Second, time.Second))
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 6; i++ {
 		rec := doRequest(t, eng, true)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("request %d: status = %d", i+1, rec.Code)
 		}
 	}
-	if aCalls.Load() != 1 {
-		t.Fatalf("401 upstream calls = %d, want 1 (it must be cooling)", aCalls.Load())
+	if aCalls.Load() != 5 {
+		t.Fatalf("401 upstream calls = %d, want 5 (it must be cooling)", aCalls.Load())
 	}
-	if bCalls.Load() != 2 {
-		t.Fatalf("healthy upstream calls = %d, want 2", bCalls.Load())
+	if bCalls.Load() != 6 {
+		t.Fatalf("healthy upstream calls = %d, want 6", bCalls.Load())
 	}
 }
 
@@ -339,7 +340,6 @@ func TestPostCommitActivityResetsWatchdog(t *testing.T) {
 	}
 }
 
-
 func TestWindowForResolutionOrder(t *testing.T) {
 	cfg := testConfig(t, "http://a", "http://b", 10*time.Second, 20*time.Second)
 	cfg.Upstreams[0].Window = config.Duration(7 * time.Second)
@@ -404,7 +404,6 @@ func TestSlowUpstreamNotKilledWithOverride(t *testing.T) {
 		t.Fatalf("no failover should have happened, b calls = %d", bCalls.Load())
 	}
 }
-
 
 func TestAdaptiveTieOrdering(t *testing.T) {
 	// two upstreams at the SAME priority; a silently dies half the time
@@ -484,10 +483,10 @@ func TestWeightedPriorityOrdering(t *testing.T) {
 	seedStats := func(eng *Engine) {
 		eng.stats = newUpstreamStats(time.Minute)
 		for i := 0; i < 6; i++ {
-			eng.stats.Observe("a", false, 0) // sr ≈ 0.18
+			eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), false, 0) // sr ≈ 0.18
 		}
 		for i := 0; i < 4; i++ {
-			eng.stats.Observe("b", true, 0.1) // sr ≈ 0.94
+			eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][1]), true, 0.1) // sr ≈ 0.94
 		}
 	}
 
@@ -516,8 +515,6 @@ func TestWeightedPriorityOrdering(t *testing.T) {
 	}
 }
 
-
-
 func TestStickySessionAffinity(t *testing.T) {
 	var aCalls, bCalls atomic.Int32
 	a := sseUpstream(t, &aCalls, "from-a")
@@ -544,13 +541,13 @@ func TestStickySessionAffinity(t *testing.T) {
 	// 0.15 margin): without stickiness the tie would flip to b, but the
 	// thread must still go home — cache hits are worth a small deficit.
 	for i := 0; i < 4; i++ {
-		eng.stats.Observe("a", false, 0)
+		eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), false, 0)
 	}
 	for i := 0; i < 8; i++ {
-		eng.stats.Observe("a", true, 0.2)
+		eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), true, 0.2)
 	}
 	for i := 0; i < 5; i++ {
-		eng.stats.Observe("b", true, 0.05)
+		eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][1]), true, 0.05)
 	}
 
 	body2 := `{"model":"m","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello thread"},{"role":"assistant","content":"hi"},{"role":"user","content":"follow up"}]}`
@@ -573,7 +570,7 @@ func TestStickySessionAffinity(t *testing.T) {
 	// but a BRUTALLY degraded home (composite far beyond margin) loses even
 	// its own thread: cache hits are not worth a dying provider
 	for i := 0; i < 14; i++ {
-		eng.stats.Observe("a", false, 0)
+		eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), false, 0)
 	}
 	req4 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body2))
 	rec4 := httptest.NewRecorder()
@@ -596,13 +593,12 @@ func TestStickyHomeLostWhenCooling(t *testing.T) {
 	seed := sessionSeed([]byte(`{"messages":[{"role":"user","content":"thread x"}]}`))
 	eng.sticky.record(seed, "a", time.Now())
 	// a is cooling: sticky must not resurrect it
-	eng.health.Fail("a", time.Now())
+	tripForTest(t, eng.health, eng.breakerKey(config.Target{Upstream: "a", Model: "m-up"}), time.Now())
 	order := eng.plan(cfg.Targets("m"), seed, time.Now())
 	if order[0].up.Name != "b" {
 		t.Fatalf("cooling home must lose sticky preference, got %q first", order[0].up.Name)
 	}
 }
-
 
 func TestBetrayalMigrationIsOneWay(t *testing.T) {
 	// the operator's scenario: thread on a, a dies mid-thread, failover to b,
@@ -706,7 +702,6 @@ func TestForgiveOnVoluntaryReturn(t *testing.T) {
 	}
 }
 
-
 func TestEstimateInputTokens(t *testing.T) {
 	small := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
 	big := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("abcdefgh", 5000) + `"}]}`)
@@ -798,7 +793,6 @@ func TestLargeRequestSurvivesSlowUpstream(t *testing.T) {
 	}
 }
 
-
 func TestKeyScopedPoolBoundary(t *testing.T) {
 	var aCalls, bCalls atomic.Int32
 	a := sseUpstream(t, &aCalls, "from-a")
@@ -855,10 +849,10 @@ func TestPerKeySuccessRateRouting(t *testing.T) {
 	cfg.PriorityWeight = 2.0
 	eng := newTestEngine(t, cfg)
 	// a chronically fails for THIS key only: global evidence stays clean
-	eng.stats.Observe("a", true, 0.1)
-	eng.stats.Observe("a", true, 0.1)
+	eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), true, 0.1)
+	eng.stats.Observe(eng.breakerKey(eng.cfg.Models["m"][0]), true, 0.1)
 	for i := 0; i < 5; i++ {
-		eng.keyStats.Observe("tenant-x", "a", false, 0)
+		eng.routeKeys.Observe("tenant-x", eng.breakerKey(cfg.Models["m"][0]), false, 0)
 	}
 	// per-key sr for a is terrible; global is fine. Weighted ordering must
 	// use the key's own evidence: eff_a(key) = 10+2×~0.3 = 10.6 vs
@@ -875,7 +869,6 @@ func TestPerKeySuccessRateRouting(t *testing.T) {
 		t.Fatalf("tenant-y inherits global evidence and prefers a, got %q", order2[0].up.Name)
 	}
 }
-
 
 func TestKeyModelGateAndPriorityOverride(t *testing.T) {
 	var aCalls, bCalls atomic.Int32

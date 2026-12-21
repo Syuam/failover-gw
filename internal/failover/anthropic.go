@@ -17,17 +17,19 @@ const anthropicVersion = "2023-06-01"
 
 var completionSeq atomic.Uint64
 
-// anthropicAdapter speaks the Anthropic Messages API for text-only requests
-// and renders the result as OpenAI chat completions. Tool calls, images and
-// OpenAI `tool` messages are rejected with a request fault until the full
-// converter lands.
+// anthropicAdapter owns the conversion state for one Messages attempt.
 type anthropicAdapter struct {
+	version    string
+	beta       string
 	lastEvent  string
 	model      string
 	id         string
 	created    int64
 	sentFinish bool
 	sentDone   bool
+	usage      anthropicUsage
+	tools      map[int]*anthropicStreamTool
+	nextTool   int
 }
 
 func newAnthropicAdapter() *anthropicAdapter {
@@ -38,21 +40,29 @@ func newAnthropicAdapter() *anthropicAdapter {
 }
 
 type openAIChatRequest struct {
-	Model       string            `json:"model"`
-	Messages    []openAIMessage   `json:"messages"`
-	MaxTokens   *int              `json:"max_tokens"`
-	Temperature *float64          `json:"temperature"`
-	TopP        *float64          `json:"top_p"`
-	Stop        json.RawMessage   `json:"stop"`
-	Tools       []json.RawMessage `json:"tools"`
-	ToolChoice  json.RawMessage   `json:"tool_choice"`
-	Stream      bool              `json:"stream"`
+	Model               string            `json:"model"`
+	Effort              string            `json:"reasoning_effort"`
+	Thinking            json.RawMessage   `json:"thinking"`
+	OutputConfig        json.RawMessage   `json:"output_config"`
+	ResponseFormat      json.RawMessage   `json:"response_format"`
+	Messages            []openAIMessage   `json:"messages"`
+	MaxCompletionTokens *int              `json:"max_completion_tokens"`
+	Parallel            *bool             `json:"parallel_tool_calls"`
+	CacheControl        json.RawMessage   `json:"cache_control"`
+	MaxTokens           *int              `json:"max_tokens"`
+	Temperature         *float64          `json:"temperature"`
+	TopP                *float64          `json:"top_p"`
+	Stop                json.RawMessage   `json:"stop"`
+	Tools               []json.RawMessage `json:"tools"`
+	ToolChoice          json.RawMessage   `json:"tool_choice"`
+	Stream              bool              `json:"stream"`
 }
 
 type openAIMessage struct {
-	Role      string            `json:"role"`
-	Content   json.RawMessage   `json:"content"`
-	ToolCalls []json.RawMessage `json:"tool_calls"`
+	Role       string            `json:"role"`
+	Content    json.RawMessage   `json:"content"`
+	ToolCallID string            `json:"tool_call_id"`
+	ToolCalls  []json.RawMessage `json:"tool_calls"`
 }
 
 func (a *anthropicAdapter) buildRequest(ctx context.Context, up config.Upstream, model string, body []byte) (*http.Request, error) {
@@ -60,38 +70,16 @@ func (a *anthropicAdapter) buildRequest(ctx context.Context, up config.Upstream,
 	if err := json.Unmarshal(body, &in); err != nil {
 		return nil, fmt.Errorf("%w: invalid request body", errUnsupported)
 	}
-	if len(in.Tools) > 0 || len(in.ToolChoice) > 0 {
-		return nil, fmt.Errorf("%w: tools/tool_choice on an anthropic upstream", errUnsupported)
-	}
+	model, effort := targetEffort(model, in.Model, in.Effort)
 	a.model = model
 
-	type anthropicMessage struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
+	messages, system, err := anthropicMessages(in.Messages)
+	if err != nil {
+		return nil, err
 	}
-	var system []string
-	messages := make([]anthropicMessage, 0, len(in.Messages))
-	for _, m := range in.Messages {
-		if len(m.ToolCalls) > 0 {
-			return nil, fmt.Errorf("%w: assistant tool_calls on an anthropic upstream", errUnsupported)
-		}
-		text, err := openAIContentText(m.Content)
-		if err != nil {
-			return nil, err
-		}
-		switch m.Role {
-		case "system":
-			system = append(system, text)
-		case "user", "assistant":
-			messages = append(messages, anthropicMessage{Role: m.Role, Content: text})
-		default:
-			return nil, fmt.Errorf("%w: message role %q", errUnsupported, m.Role)
-		}
+	if in.MaxCompletionTokens != nil {
+		in.MaxTokens = in.MaxCompletionTokens
 	}
-	if len(messages) == 0 {
-		return nil, fmt.Errorf("%w: no user/assistant messages", errUnsupported)
-	}
-
 	maxTokens := 4096
 	if in.MaxTokens != nil && *in.MaxTokens > 0 {
 		maxTokens = *in.MaxTokens
@@ -102,8 +90,17 @@ func (a *anthropicAdapter) buildRequest(ctx context.Context, up config.Upstream,
 		"messages":   messages,
 		"stream":     in.Stream,
 	}
-	if len(system) > 0 {
-		payload["system"] = strings.Join(system, "\n\n")
+	if err := anthropicOutput(payload, in, effort, maxTokens); err != nil {
+		return nil, err
+	}
+	if system != nil {
+		payload["system"] = system
+	}
+	if len(in.CacheControl) > 0 {
+		payload["cache_control"] = in.CacheControl
+	}
+	if err := anthropicTools(payload, in); err != nil {
+		return nil, err
 	}
 	if in.Temperature != nil {
 		payload["temperature"] = *in.Temperature
@@ -125,7 +122,14 @@ func (a *anthropicAdapter) buildRequest(ctx context.Context, up config.Upstream,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream, application/json")
-	req.Header.Set("anthropic-version", anthropicVersion)
+	version := a.version
+	if version == "" {
+		version = anthropicVersion
+	}
+	req.Header.Set("anthropic-version", version)
+	if a.beta != "" {
+		req.Header.Set("anthropic-beta", a.beta)
+	}
 	if up.APIKey != "" {
 		req.Header.Set("x-api-key", up.APIKey)
 	}
@@ -133,32 +137,6 @@ func (a *anthropicAdapter) buildRequest(ctx context.Context, up config.Upstream,
 		req.Header.Set(k, v)
 	}
 	return req, nil
-}
-
-func openAIContentText(raw json.RawMessage) (string, error) {
-	if len(raw) == 0 {
-		return "", nil
-	}
-	var text string
-	if err := json.Unmarshal(raw, &text); err == nil {
-		return text, nil
-	}
-	var parts []struct {
-		Type     string          `json:"type"`
-		Text     string          `json:"text"`
-		ImageURL json.RawMessage `json:"image_url"`
-	}
-	if err := json.Unmarshal(raw, &parts); err != nil {
-		return "", fmt.Errorf("%w: message content", errUnsupported)
-	}
-	var out strings.Builder
-	for _, part := range parts {
-		if part.Type != "text" {
-			return "", fmt.Errorf("%w: content part %q on an anthropic upstream", errUnsupported, part.Type)
-		}
-		out.WriteString(part.Text)
-	}
-	return out.String(), nil
 }
 
 func openAIStopSequences(raw json.RawMessage) []string {
@@ -197,76 +175,8 @@ func (a *anthropicAdapter) feed(line []byte) (SniffResult, [][]byte) {
 		return SniffNothing, nil
 	}
 	event := a.lastEvent
-	if event == "" {
-		var probe struct {
-			Type string `json:"type"`
-		}
-		_ = json.Unmarshal(payload, &probe)
-		event = probe.Type
-	}
-
-	switch event {
-	case "message_start":
-		return SniffActivity, [][]byte{a.chunk(map[string]any{"role": "assistant"}, nil)}
-	case "content_block_start":
-		var ev struct {
-			ContentBlock struct {
-				Type string `json:"type"`
-			} `json:"content_block"`
-		}
-		if json.Unmarshal(payload, &ev) == nil && ev.ContentBlock.Type == "tool_use" {
-			return SniffEffective, [][]byte{a.chunk(map[string]any{"tool_calls": []any{map[string]any{"index": 0, "type": "function"}}}, nil)}
-		}
-		return SniffActivity, nil
-	case "content_block_delta":
-		var ev struct {
-			Delta struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"delta"`
-		}
-		if err := json.Unmarshal(payload, &ev); err != nil {
-			return SniffNothing, nil
-		}
-		if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
-			return SniffEffective, [][]byte{a.chunk(map[string]any{"content": ev.Delta.Text}, nil)}
-		}
-		return SniffActivity, nil
-	case "message_delta":
-		var ev struct {
-			Delta struct {
-				StopReason string `json:"stop_reason"`
-			} `json:"delta"`
-		}
-		_ = json.Unmarshal(payload, &ev)
-		if a.sentFinish {
-			return SniffActivity, nil
-		}
-		a.sentFinish = true
-		return SniffActivity, [][]byte{a.chunk(map[string]any{}, anthropicStopReason(ev.Delta.StopReason))}
-	case "message_stop":
-		if a.sentDone {
-			return SniffTerminal, nil
-		}
-		a.sentDone = true
-		return SniffTerminal, [][]byte{[]byte("data: [DONE]\n\n")}
-	case "error":
-		var ev struct {
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		_ = json.Unmarshal(payload, &ev)
-		frame, _ := json.Marshal(map[string]any{
-			"error": map[string]any{"message": "upstream stream error", "type": ev.Error.Type},
-		})
-		return SniffTerminal, [][]byte{append(append([]byte("data: "), frame...), '\n', '\n')}
-	case "ping":
-		return SniffNothing, nil
-	default:
-		return SniffNothing, nil
-	}
+	a.lastEvent = ""
+	return a.convertEvent(payload, event)
 }
 
 func (a *anthropicAdapter) chunk(delta map[string]any, finish any) []byte {
@@ -301,15 +211,10 @@ func anthropicStopReason(reason string) string {
 }
 
 type anthropicResponse struct {
-	Content []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
-	StopReason string `json:"stop_reason"`
-	Usage      struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-	} `json:"usage"`
+	Content    []anthropicBlock `json:"content"`
+	StopReason string           `json:"stop_reason"`
+	Usage      anthropicUsage   `json:"usage"`
+	Error      json.RawMessage  `json:"error"`
 }
 
 func (a *anthropicAdapter) effectiveBody(body []byte) bool {
@@ -317,12 +222,22 @@ func (a *anthropicAdapter) effectiveBody(body []byte) bool {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return false
 	}
+	if len(resp.Error) > 0 && string(resp.Error) != "null" {
+		return false
+	}
+	effective := false
 	for _, block := range resp.Content {
-		if (block.Type == "text" && block.Text != "") || block.Type == "tool_use" {
-			return true
+		switch block.Type {
+		case "text":
+			effective = effective || block.Text != ""
+		case "tool_use":
+			if block.ID == "" || block.Name == "" || !anthropicObject(block.Input) {
+				return false
+			}
+			effective = true
 		}
 	}
-	return false
+	return effective
 }
 
 func (a *anthropicAdapter) convertBody(body []byte) ([]byte, error) {
@@ -331,26 +246,25 @@ func (a *anthropicAdapter) convertBody(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	var text strings.Builder
+	var calls []any
 	for _, block := range resp.Content {
-		if block.Type == "text" {
+		switch block.Type {
+		case "text":
 			text.WriteString(block.Text)
+		case "tool_use":
+			calls = append(calls, block.call(string(block.Input)))
 		}
 	}
-	out := map[string]any{
-		"id":      a.id,
-		"object":  "chat.completion",
-		"created": a.created,
-		"model":   a.model,
-		"choices": []any{map[string]any{
-			"index":         0,
-			"message":       map[string]any{"role": "assistant", "content": text.String()},
-			"finish_reason": anthropicStopReason(resp.StopReason),
-		}},
-		"usage": map[string]any{
-			"prompt_tokens":     resp.Usage.InputTokens,
-			"completion_tokens": resp.Usage.OutputTokens,
-			"total_tokens":      resp.Usage.InputTokens + resp.Usage.OutputTokens,
-		},
+	message := map[string]any{"role": "assistant", "content": text.String()}
+	if len(calls) > 0 {
+		message["tool_calls"] = calls
+		if text.Len() == 0 {
+			message["content"] = nil
+		}
+	}
+	out := map[string]any{"id": a.id, "object": "chat.completion", "created": a.created, "model": a.model, "choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": anthropicStopReason(resp.StopReason)}}}
+	if usage := resp.Usage.openAI(); usage != nil {
+		out["usage"] = usage
 	}
 	return json.Marshal(out)
 }

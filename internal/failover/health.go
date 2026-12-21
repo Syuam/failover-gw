@@ -1,133 +1,181 @@
 package failover
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
 
-// Health remembers which upstreams recently failed before producing output.
-// A failed hop cools down with exponential backoff; a delivered hop clears it.
-type Health struct {
-	mu       sync.Mutex
-	base     time.Duration
-	max      time.Duration
-	probeTTL time.Duration
-	m        map[string]*healthState
-}
+const (
+	windowSeconds      = 30
+	minSamples         = 20
+	lowTrafficFailures = 5
+	recoverySuccesses  = 3
+)
 
+// Fixed memory per upstream/model. Count only conclusive, completed hops.
+type sampleBucket struct {
+	second     int64
+	total, bad int
+}
 type healthState struct {
-	fails int
-	until time.Time
-	// probing marks that exactly one request is re-validating this upstream
-	// after its cooldown expired. Further requests treat it as still cooling
-	// so a dead upstream never gets a thundering herd of full-window probes.
+	fails      int // consecutive trips, not failed hops
+	until      time.Time
+	generation uint64
+	buckets    [windowSeconds]sampleBucket
+	streak     int
+	recovered  int
 	probing    bool
 	probeSince time.Time
+	earlyUsed  bool
+}
+type Health struct {
+	mu                  sync.Mutex
+	base, max, probeTTL time.Duration
+	m                   map[string]*healthState
+	seq                 uint64
+}
+type healthTicket struct {
+	name       string
+	generation uint64
+	probe      bool
+}
+type transition struct {
+	cooldown  time.Duration
+	recovered bool
+	trips     int
 }
 
 func NewHealth(base, max, probeTTL time.Duration) *Health {
 	if base <= 0 {
-		base = 30 * time.Second
+		base = 10 * time.Second
 	}
 	if max < base {
-		max = 2 * time.Minute
+		max = maxDuration(base, time.Minute)
 	}
 	if probeTTL <= 0 {
 		probeTTL = 6 * time.Minute
 	}
-	return &Health{base: base, max: max, probeTTL: probeTTL, m: map[string]*healthState{}}
+	return &Health{base: base, max: max, probeTTL: probeTTL, m: make(map[string]*healthState)}
 }
-
-// Admit reports — WITHOUT acquiring anything — whether the upstream may be
-// tried now. cooling is true when the upstream is inside its cooldown window
-// or when its revalidation slot is already taken; in both cases the caller
-// may still probe it once when every candidate is cooling.
-//
-// The singleflight slot itself is acquired lazily with TryProbe at the moment
-// the hop actually runs. Splitting consultation from acquisition matters
-// because plan-time filtering (sticky betrayal lists) can drop a candidate
-// after consultation: a slot acquired-but-never-run would leak and pin the
-// upstream in permanent revalidation.
-func (h *Health) Admit(name string, now time.Time) (ok, cooling bool) {
+func maxDuration(a, b time.Duration) time.Duration {
+	if a > b {
+		return a
+	}
+	return b
+}
+func (h *Health) Admit(name string, now time.Time) (bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := h.m[name]
-	if st == nil {
+	s := h.m[name]
+	if s == nil || s.fails == 0 {
 		return true, false
 	}
-	if now.Before(st.until) {
+	if now.Before(s.until) {
 		return false, true
 	}
-	// cooldown expired: admissible, but only one concurrent revalidation
-	if st.probing && now.Before(st.probeSince.Add(h.probeTTL)) {
-		return true, true
-	}
-	return true, false
+	return true, s.probing && now.Before(s.probeSince.Add(h.probeTTL))
 }
 
-// TryProbe arbitrates the singleflight revalidation slot at hop time.
-//
-// It only gates upstreams that have a failure record — for those, at most one
-// in-flight hop may revalidate at a time. Upstreams with a clean record (nil
-// state, the common case) always pass without acquisition: the slot exists to
-// protect recovering upstreams from thundering herds, never to serialize
-// ordinary healthy traffic.
-func (h *Health) TryProbe(name string, now time.Time) bool {
+// Re-check at dispatch, including stale plans and all-cooling fallback.
+func (h *Health) begin(name string, now time.Time, fallback bool) (healthTicket, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	st := h.m[name]
-	if st == nil {
-		return true // no failure history: unrestricted
+	s := h.m[name]
+	if s == nil {
+		h.seq++
+		s = &healthState{generation: h.seq}
+		h.m[name] = s
 	}
-	if now.Before(st.until) {
-		return true // still cooling: no slot semantics, the plan skips it anyway
+	if s.fails > 0 {
+		if s.probing && now.Before(s.probeSince.Add(h.probeTTL)) {
+			return healthTicket{}, false
+		}
+		if now.Before(s.until) {
+			if !fallback || s.earlyUsed {
+				return healthTicket{}, false
+			}
+			s.earlyUsed = true
+		}
+		h.seq++
+		s.generation = h.seq
+		s.probing = true
+		s.probeSince = now
 	}
-	if st.probing && now.Before(st.probeSince.Add(h.probeTTL)) {
-		return false
-	}
-	st.probing = true
-	st.probeSince = now
-	return true
+	return healthTicket{name, s.generation, s.fails > 0}, true
 }
-
-// EndProbe clears the singleflight probe mark without judging the upstream,
-// for inconclusive outcomes (the caller hung up, or the upstream answered
-// with a request fault / 429 that neither proves health nor justifies cooling).
-func (h *Health) EndProbe(name string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if st := h.m[name]; st != nil {
-		st.probing = false
+func (s *healthState) record(now time.Time, bad bool) bool {
+	sec := now.Unix()
+	b := &s.buckets[sec%windowSeconds]
+	if b.second != sec {
+		*b = sampleBucket{second: sec}
 	}
+	b.total++
+	if !bad {
+		s.streak = 0
+	} else {
+		b.bad++
+		s.streak++
+	}
+	total, failed := 0, 0
+	for i := range s.buckets {
+		v := &s.buckets[i]
+		if v.second > sec-windowSeconds && v.second <= sec {
+			total += v.total
+			failed += v.bad
+		}
+	}
+	// Two independent gates. Only judged completions advance the streak;
+	// a real success resets it even when the previous failure was hours ago.
+	return s.streak >= lowTrafficFailures || (total >= minSamples && 2*failed >= total)
 }
-
-// Success clears the upstream's cooldown history.
-func (h *Health) Success(name string) {
+func (h *Health) finish(t healthTicket, now time.Time, success, ignore bool) transition {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.m, name)
+	s := h.m[t.name]
+	if s == nil || s.generation != t.generation {
+		return transition{}
+	}
+	if t.probe {
+		if !s.probing {
+			return transition{}
+		}
+		s.probing = false
+		if ignore {
+			return transition{}
+		}
+		if success {
+			s.recovered++
+			if s.recovered >= recoverySuccesses {
+				delete(h.m, t.name)
+				return transition{recovered: true}
+			}
+			return transition{}
+		}
+		s.recovered = 0
+		// A single early fallback cannot extend the current cooldown.
+		if now.Before(s.until) {
+			return transition{}
+		}
+	} else {
+		if ignore || !s.record(now, !success) {
+			return transition{}
+		}
+	}
+	return h.trip(t.name, now, s.fails+1)
 }
-
-// Fail records a hop failure and returns the cooldown applied.
-func (h *Health) Fail(name string, now time.Time) time.Duration {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	st := h.m[name]
-	if st == nil {
-		st = &healthState{}
-		h.m[name] = st
+func (h *Health) trip(name string, now time.Time, trips int) transition {
+	d := h.base
+	for i := 1; i < trips && d < h.max; i++ {
+		if d > h.max/2 {
+			d = h.max
+			break
+		}
+		d *= 2
 	}
-	st.fails++
-	st.probing = false
-	cooldown := h.base
-	for i := 1; i < st.fails && cooldown < h.max; i++ {
-		cooldown *= 2
-	}
-	if cooldown > h.max {
-		cooldown = h.max
-	}
-	st.until = now.Add(cooldown)
-	return cooldown
+	h.seq++
+	h.m[name] = &healthState{generation: h.seq, fails: trips, until: now.Add(d)}
+	return transition{cooldown: d, trips: trips}
 }
 
 // ExportHealth captures the failure states for persistence: name, fail count
@@ -145,6 +193,9 @@ func (h *Health) Export(now time.Time) []HealthExport {
 	defer h.mu.Unlock()
 	out := make([]HealthExport, 0, len(h.m))
 	for name, st := range h.m {
+		if st.fails == 0 {
+			continue
+		}
 		var ms int64
 		if now.Before(st.until) {
 			ms = st.until.Sub(now).Milliseconds()
@@ -165,9 +216,10 @@ func (h *Health) Import(items []HealthExport, now time.Time) {
 		if it.Name == "" || it.Fails <= 0 {
 			continue
 		}
-		h.m[it.Name] = &healthState{
+		h.seq++
+		h.m[it.Name] = &healthState{generation: h.seq,
 			fails: it.Fails,
-			until: now.Add(time.Duration(it.CoolingMs) * time.Millisecond),
+			until: now.Add(min(time.Duration(it.CoolingMs)*time.Millisecond, h.max)),
 		}
 	}
 }
@@ -178,10 +230,17 @@ func (h *Health) Snapshot(now time.Time) map[string]string {
 	defer h.mu.Unlock()
 	out := make(map[string]string, len(h.m))
 	for name, st := range h.m {
+		if st.fails == 0 {
+			continue
+		}
+		// Health reports expose the affected model, never the circuit digest.
+		if i := strings.LastIndex(name, "|kid-"); i >= 0 && len(name)-i == 69 {
+			name = name[:i]
+		}
 		if now.Before(st.until) {
 			out[name] = "cooling until " + st.until.UTC().Format(time.RFC3339)
-		} else {
-			out[name] = "ok"
+		} else if out[name] == "" {
+			out[name] = "half-open"
 		}
 	}
 	return out

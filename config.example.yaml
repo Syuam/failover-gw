@@ -1,25 +1,41 @@
+# Only switch on upstream HTTP 4xx/5xx or connection refused. Commit 200 SSE immediately.
+# No same-hop retries, empty-output gate or sliding timers. Keep the order deadline.
+status_or_refused_only: false
 listen: ":8080"
 
+# Weighted budget: 1 unit per started 256 KiB; >4 MiB or unknown = 24.
+# Large slots are held through completion; allow memory for concurrent 64 MiB uploads.
+# Omitted: unlimited units, one large slot, no queue. Enable queue + wait together.
+# Exhaustion: 503 gateway_capacity_exceeded, Retry-After: 2 (not upstream failure).
+admission_units: 96
+large_concurrency: 2
+admission_queue: 12
+admission_wait: 2s
+
 # Optional: require "Authorization: Bearer <master_key>" on this gateway.
-# Leave empty when it sits behind your billing gateway on a private network.
+# Empty disables admin access; a master key is required with stored keys.
 master_key: ""
 
 # One hop may stay silent this long BEFORE the first visible token.
 # Must stay well below your clients' own idle timeout.
 window: 30s
 nonstream_window: 180s
-order_timeout: 360s
+order_timeout: 1800s
 
 # After content commit a hop can never be replayed, but a mid-stream-dead
 # upstream must not hang the client either. Any upstream byte (even blank
 # keepalives) resets this watchdog; silence longer than this cuts the stream.
 stall_timeout: 60s
+# Independent post-commit progress deadline (not extended by pings), and
+# first-to-second delta alert threshold (monitoring only). Both hot-editable.
+output_stall_seconds: 60
+second_gap_seconds: 10
 
 # Dynamic window scaling: prefill time grows with input size, so large
 # requests earn extra pre-output budget — base + tokens/1000 × window_per_1k,
 # capped at base + window_max_extra. Token count is estimated (chars/4).
 # Optional: persist cooldown/sticky/evidence state across restarts.
-# Memory stays authoritative; redis_url empty disables persistence entirely.
+# API keys and their permissions use SQLite (-db or GATEWAY_DB), not Redis.
 # redis_url: "redis://127.0.0.1:6379/0"
 
 # Fast same-upstream retries for cheap transient failures only: pre-header

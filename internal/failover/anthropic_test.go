@@ -55,7 +55,7 @@ func TestAnthropicBuildRequest(t *testing.T) {
 	}
 }
 
-func TestAnthropicRejectsTools(t *testing.T) {
+func TestAnthropicRejectsUnsupportedTools(t *testing.T) {
 	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -73,7 +73,7 @@ func TestAnthropicRejectsTools(t *testing.T) {
 	}
 	eng := NewEngine(cfg, &http.Client{}, NewHealth(time.Second, time.Second, time.Minute), metrics.New(), nil)
 
-	body := `{"model":"m","stream":true,"tools":[{"type":"function","function":{"name":"x"}}],"messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"m","stream":true,"tools":[{"type":"custom","custom":{"name":"x"}}],"messages":[{"role":"user","content":"hi"}]}`
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	eng.ServeHTTP(rec, req)
@@ -137,7 +137,7 @@ func TestAnthropicStreamConversion(t *testing.T) {
 			t.Fatalf("body missing %q:\n%s", want, out)
 		}
 	}
-	if rec.Header().Get("X-Failover-Upstream") != "a" {
+	if rec.Header().Get("X-Failover-Upstream") != "" {
 		t.Fatalf("upstream header = %q", rec.Header().Get("X-Failover-Upstream"))
 	}
 }

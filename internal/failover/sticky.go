@@ -1,8 +1,6 @@
 package failover
 
 import (
-	"encoding/json"
-	"hash/fnv"
 	"sync"
 	"time"
 )
@@ -12,9 +10,12 @@ import (
 // landing elsewhere — cached input tokens are billed at a fraction of full
 // price — so stickiness is a cost mechanism first and a convenience second.
 type stickyMap struct {
-	mu sync.Mutex
-	m  map[uint64]stickyEntry
-	ttl time.Duration
+	adminMu   sync.Mutex
+	control   affinityControl
+	nextSweep time.Time
+	mu        sync.Mutex
+	m         map[uint64]stickyEntry
+	ttl       time.Duration
 }
 
 type stickyEntry struct {
@@ -33,46 +34,6 @@ func newStickyMap(ttl time.Duration) *stickyMap {
 		ttl = 30 * time.Minute
 	}
 	return &stickyMap{m: map[uint64]stickyEntry{}, ttl: ttl}
-}
-
-// sessionSeed derives a stable conversation key from the request body: the
-// system prompt plus the first user message. Continuations of one thread
-// share the same opening, so they hash alike; unrelated conversations do not.
-// Returns 0 when the body carries no usable anchor.
-func sessionSeed(body []byte) uint64 {
-	var req struct {
-		Messages []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return 0
-	}
-	h := fnv.New64a()
-	used := false
-	for _, m := range req.Messages {
-		if m.Role != "system" && m.Role != "user" {
-			continue
-		}
-		var text string
-		if err := json.Unmarshal(m.Content, &text); err != nil {
-			// array-shaped content: hash the raw parts in order
-			text = string(m.Content)
-		}
-		h.Write([]byte(m.Role))
-		h.Write([]byte{0})
-		h.Write([]byte(text))
-		h.Write([]byte{0xff})
-		used = true
-		if m.Role == "user" {
-			break // first user message is enough anchor
-		}
-	}
-	if !used {
-		return 0
-	}
-	return h.Sum64()
 }
 
 // home returns the remembered upstream for this conversation, or "" when
@@ -117,7 +78,14 @@ func (s *stickyMap) record(seed uint64, upstream string, now time.Time) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.m[seed] = stickyEntry{upstream: upstream, expires: now.Add(s.ttl)}
+	if !s.room(seed, now) {
+		return
+	}
+	e := s.m[seed]
+	e.upstream = upstream
+	e.expires = now.Add(s.ttl)
+	delete(e.betrayed, upstream)
+	s.m[seed] = e
 }
 
 // betray marks that upstream failed this conversation mid-thread. The mark
@@ -129,14 +97,21 @@ func (s *stickyMap) betray(seed uint64, upstream string, now time.Time) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.room(seed, now) {
+		return
+	}
 	e, ok := s.m[seed]
-	if !ok {
+	if !ok || now.After(e.expires) {
 		e = stickyEntry{expires: now.Add(s.ttl)}
 	}
 	if e.betrayed == nil {
 		e.betrayed = map[string]time.Time{}
 	}
 	e.betrayed[upstream] = now.Add(s.ttl)
+	if e.upstream == upstream {
+		e.upstream = ""
+	}
+	e.expires = now.Add(s.ttl)
 	s.m[seed] = e
 }
 
@@ -173,10 +148,10 @@ func (s *stickyMap) isBetrayed(seed uint64, upstream string, now time.Time) bool
 
 // StickyExport captures one conversation's memory for persistence.
 type StickyExport struct {
-	Seed        uint64            `json:"seed"`
-	Upstream    string            `json:"upstream"`
-	HomeMs      int64             `json:"home_ms"`      // ms of home TTL remaining
-	BetrayedMs  map[string]int64  `json:"betrayed_ms"`  // upstream -> ms remaining
+	Seed       uint64           `json:"seed"`
+	Upstream   string           `json:"upstream"`
+	HomeMs     int64            `json:"home_ms"`     // ms of home TTL remaining
+	BetrayedMs map[string]int64 `json:"betrayed_ms"` // upstream -> ms remaining
 }
 
 // Export returns all live conversation memories.
@@ -249,12 +224,15 @@ func (s *stickyMap) adminList(now time.Time) []StickyView {
 }
 
 // sweep drops expired homes; called lazily on record.
-func (s *stickyMap) sweep(now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k, e := range s.m {
-		if now.After(e.expires) {
-			delete(s.m, k)
+func (s *stickyMap) room(seed uint64, now time.Time) bool {
+	if !now.Before(s.nextSweep) {
+		s.nextSweep = now.Add(time.Minute)
+		for k, e := range s.m {
+			if now.After(e.expires) {
+				delete(s.m, k)
+			}
 		}
 	}
+	_, known := s.m[seed]
+	return known || len(s.m) < 10000
 }

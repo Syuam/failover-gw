@@ -2,9 +2,13 @@ package failover
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -13,16 +17,17 @@ import (
 // scope which upstreams a caller may consume — the many-to-many binding table
 // is the operator's lever for carving pools per customer tier.
 type APIKey struct {
-	ID        string    `json:"id"`         // full token, shown once at creation
-	Name      string    `json:"name"`       // 中文备注
+	ID        string    `json:"id"`   // SHA-256 handle, except for the one-time Create response
+	Name      string    `json:"name"` // 中文备注
 	Disabled  bool      `json:"disabled"`
-	Bindings  []string  `json:"bindings"`   // upstream names; empty = whole pool
+	Bindings  []string  `json:"bindings"` // upstream names; empty = whole pool
 	CreatedAt time.Time `json:"created_at"`
 	// Models scopes which customer models this key may call, and per-model
 	// routing overrides. Empty = every configured model with global routing.
 	// A key with entries here may ONLY use these models — anything else is
 	// rejected 403 before any upstream is touched.
-	Models map[string]KeyModelScope `json:"models,omitempty"`
+	BreakerOff map[string]map[string]bool `json:"breaker_off,omitempty"` // independent of model allowlist
+	Models     map[string]KeyModelScope   `json:"models,omitempty"`
 }
 
 // KeyModelScope is one model's key-specific routing carve-out:
@@ -30,104 +35,86 @@ type APIKey struct {
 //   - PriorityOverride re-points individual chain entries — the operator can
 //     give this key a completely different failover order per upstream
 type KeyModelScope struct {
-	Upstreams        []string       `json:"upstreams,omitempty"`
-	PriorityOverride map[string]int `json:"priority_override,omitempty"` // upstream name -> priority
+	Attached         map[string]string `json:"attached,omitempty"` // opt-in candidate upstream -> pinned model
+	Upstreams        []string          `json:"upstreams,omitempty"`
+	PriorityOverride map[string]int    `json:"priority_override,omitempty"` // upstream name -> priority
 }
 
-// keyStore keeps keys in memory (authoritative for reads) and mirrors every
-// mutation write-through to redis. Lookup is constant-time on the hot path.
+// KeyDB commits mutations synchronously before they become visible to readers.
+type KeyDB interface {
+	SaveKey(APIKey) error
+	DeleteKey(string) error
+	LoadKeys() ([]APIKey, error)
+}
+
+// Each published key is immutable. Serialize writers separately so fsync
+// never stalls authentication or concurrent dashboard reads.
 type keyStore struct {
-	mu   sync.RWMutex
-	keys map[string]*APIKey
+	write sync.Mutex
+	mu    sync.RWMutex
+	keys  map[string]*APIKey
+	db    KeyDB
 }
 
-func newKeyStore() *keyStore {
-	return &keyStore{keys: map[string]*APIKey{}}
-}
+func newKeyStore() *keyStore { return &keyStore{keys: make(map[string]*APIKey)} }
 
-// KeyExport serializes one key for persistence.
-type KeyExport struct {
-	ID        string                    `json:"id"`
-	Name      string                    `json:"name"`
-	Disabled  bool                      `json:"disabled"`
-	Bindings  []string                  `json:"bindings"`
-	CreatedAt int64                     `json:"created_at"`
-	Models    map[string]KeyModelScope  `json:"models,omitempty"`
-}
-
-func (s *keyStore) Export() []KeyExport {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]KeyExport, 0, len(s.keys))
-	for _, k := range s.keys {
-		x := KeyExport{
-			ID: k.ID, Name: k.Name, Disabled: k.Disabled,
-			Bindings: append([]string(nil), k.Bindings...),
-			CreatedAt: k.CreatedAt.Unix(),
-		}
-		if k.Models != nil {
-			x.Models = map[string]KeyModelScope{}
-			for m, sc := range k.Models {
-				nsc := KeyModelScope{Upstreams: append([]string(nil), sc.Upstreams...), PriorityOverride: map[string]int{}}
-				for u, p := range sc.PriorityOverride {
-					nsc.PriorityOverride[u] = p
-				}
-				x.Models[m] = nsc
-			}
-		}
-		out = append(out, x)
+// UseKeyDB must run before serving requests.
+func (e *Engine) UseKeyDB(db KeyDB) error {
+	items, err := db.LoadKeys()
+	if err != nil {
+		return err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
-	return out
+	s := newKeyStore()
+	s.db = db
+	for i := range items {
+		s.keys[items[i].ID] = &items[i]
+	}
+	e.keys = s
+	return nil
 }
 
-// Import hydrates keys at startup.
-func (s *keyStore) Import(items []KeyExport) {
+func KeyHandle(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "kid-" + hex.EncodeToString(sum[:])
+}
+
+// Accept legacy admin requests using the original token, never the inverse.
+func adminID(id string) string {
+	if strings.HasPrefix(id, "fgw-") {
+		return KeyHandle(id)
+	}
+	return id
+}
+
+func (s *keyStore) publish(k APIKey) error {
+	if s.db != nil {
+		if err := s.db.SaveKey(k); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, it := range items {
-		if it.ID == "" {
-			continue
-		}
-		nk := &APIKey{
-			ID: it.ID, Name: it.Name, Disabled: it.Disabled,
-			Bindings: append([]string(nil), it.Bindings...),
-			CreatedAt: time.Unix(it.CreatedAt, 0),
-		}
-		if it.Models != nil {
-			nk.Models = map[string]KeyModelScope{}
-			for m, sc := range it.Models {
-				nsc := KeyModelScope{Upstreams: append([]string(nil), sc.Upstreams...), PriorityOverride: map[string]int{}}
-				for u, p := range sc.PriorityOverride {
-					nsc.PriorityOverride[u] = p
-				}
-				nk.Models[m] = nsc
-			}
-		}
-		s.keys[it.ID] = nk
-	}
+	s.keys[k.ID] = &k
+	s.mu.Unlock()
+	return nil
 }
-
-var errKeyExists = errors.New("key already exists")
-
-// create mints a new key with a random token.
 func (s *keyStore) Create(name string) (*APIKey, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
-	id := "fgw-" + hex.EncodeToString(buf)
-	k := &APIKey{ID: id, Name: name, CreatedAt: time.Now()}
-	s.mu.Lock()
-	if _, exists := s.keys[id]; exists {
-		s.mu.Unlock()
-		return nil, errKeyExists
+	token := "fgw-" + hex.EncodeToString(buf)
+	k := APIKey{ID: KeyHandle(token), Name: name, CreatedAt: time.Now(), Bindings: []string{}}
+	s.write.Lock()
+	defer s.write.Unlock()
+	if _, ok := s.Get(k.ID); ok {
+		return nil, errors.New("key already exists")
 	}
-	s.keys[id] = k
-	s.mu.Unlock()
-	return k, nil
+	if err := s.publish(k); err != nil {
+		return nil, err
+	}
+	k.ID = token
+	return &k, nil
 }
-
 func (s *keyStore) Get(id string) (*APIKey, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -135,50 +122,71 @@ func (s *keyStore) Get(id string) (*APIKey, bool) {
 	return k, ok
 }
 
-// update applies a mutation under lock.
-func (s *keyStore) Update(id string, fn func(*APIKey)) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	k, ok := s.keys[id]
+var ErrKeyNotFound = errors.New("key not found")
+
+func (s *keyStore) Update(id string, fn func(*APIKey)) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	k, ok := s.Get(adminID(id))
 	if !ok {
-		return false
+		return ErrKeyNotFound
 	}
-	fn(k)
-	return true
+	next := k.clone()
+	fn(&next)
+	next.ID = k.ID
+	return s.publish(next)
 }
-
-func (s *keyStore) Delete(id string) bool {
+func (s *keyStore) Delete(id string) error {
+	s.write.Lock()
+	defer s.write.Unlock()
+	id = adminID(id)
+	if _, ok := s.Get(id); !ok {
+		return ErrKeyNotFound
+	}
+	if s.db != nil {
+		if err := s.db.DeleteKey(id); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.keys[id]; !ok {
-		return false
-	}
 	delete(s.keys, id)
-	return true
+	s.mu.Unlock()
+	return nil
 }
-
-// list returns keys in creation order with tokens masked for display.
+func (k *APIKey) clone() APIKey {
+	cp := *k
+	cp.BreakerOff = maps.Clone(k.BreakerOff)
+	for m, disabled := range cp.BreakerOff {
+		cp.BreakerOff[m] = maps.Clone(disabled)
+	}
+	cp.Bindings = append([]string{}, k.Bindings...)
+	if k.Models != nil {
+		cp.Models = map[string]KeyModelScope{}
+		for m, sc := range k.Models {
+			nsc := KeyModelScope{
+				Upstreams:        append([]string(nil), sc.Upstreams...),
+				PriorityOverride: map[string]int{},
+			}
+			for u, p := range sc.PriorityOverride {
+				nsc.PriorityOverride[u] = p
+			}
+			if len(sc.Attached) > 0 {
+				nsc.Attached = map[string]string{}
+				for u, v := range sc.Attached {
+					nsc.Attached[u] = v
+				}
+			}
+			cp.Models[m] = nsc
+		}
+	}
+	return cp
+}
 func (s *keyStore) List() []APIKey {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]APIKey, 0, len(s.keys))
 	for _, k := range s.keys {
-		cp := *k
-		cp.Bindings = append([]string(nil), k.Bindings...)
-		if k.Models != nil {
-			cp.Models = map[string]KeyModelScope{}
-			for m, sc := range k.Models {
-				nsc := KeyModelScope{
-					Upstreams:        append([]string(nil), sc.Upstreams...),
-					PriorityOverride: map[string]int{},
-				}
-				for u, p := range sc.PriorityOverride {
-					nsc.PriorityOverride[u] = p
-				}
-				cp.Models[m] = nsc
-			}
-		}
-		out = append(out, cp)
+		out = append(out, k.clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
@@ -211,4 +219,41 @@ func (k *APIKey) allows(upstream string) bool {
 		}
 	}
 	return false
+}
+
+// SetBreaker never extends the key's model allowlist or upstream bindings.
+func (e *Engine) SetBreaker(id, model, upstream string, enabled bool) error {
+	s := e.keys
+	s.write.Lock()
+	defer s.write.Unlock()
+	k, ok := s.Get(adminID(id))
+	if !ok {
+		return ErrKeyNotFound
+	}
+	sc := k.Models[model]
+	if !k.allowsModel(model) || !k.allows(upstream) || (len(sc.Upstreams) > 0 && !slices.Contains(sc.Upstreams, upstream)) {
+		return ErrUnavailable
+	}
+	for _, target := range e.withAttached(model, e.cfg.Targets(model), sc) {
+		if target.Upstream != upstream {
+			continue
+		}
+		next := k.clone()
+		if enabled {
+			delete(next.BreakerOff[model], upstream)
+			if len(next.BreakerOff[model]) == 0 {
+				delete(next.BreakerOff, model)
+			}
+		} else {
+			if next.BreakerOff == nil {
+				next.BreakerOff = map[string]map[string]bool{}
+			}
+			if next.BreakerOff[model] == nil {
+				next.BreakerOff[model] = map[string]bool{}
+			}
+			next.BreakerOff[model][upstream] = true
+		}
+		return s.publish(next)
+	}
+	return ErrUnavailable
 }

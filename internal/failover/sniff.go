@@ -11,14 +11,18 @@ type SniffResult int
 
 const (
 	SniffNothing SniffResult = iota
-	// SniffActivity means the upstream is working (role frame, reasoning
-	// tokens, keepalive) but nothing the customer may see has arrived yet.
+	// SniffActivity means the upstream is working (role frame,
+	// keepalive) but nothing the customer may see has arrived yet.
 	SniffActivity
 	// SniffEffective means visible content or a tool call reached the stream.
 	// From this point the hop can never be replayed.
 	SniffEffective
 	// SniffTerminal means the stream finished without effective content.
 	SniffTerminal
+	// SniffComplete is a terminal event carrying the entire visible response.
+	SniffComplete
+	// SniffFailed stops the hop without exposing supplier error details.
+	SniffFailed
 )
 
 // Sniffer inspects upstream SSE lines without buffering the whole response.
@@ -41,13 +45,16 @@ func (s *Sniffer) Feed(line []byte) SniffResult {
 		return SniffTerminal
 	}
 	var frame struct {
+		Error   json.RawMessage `json:"error"`
 		Choices []struct {
 			Delta struct {
-				Content      json.RawMessage   `json:"content"`
-				Reasoning    json.RawMessage   `json:"reasoning_content"`
-				ToolCalls    []json.RawMessage `json:"tool_calls"`
-				FunctionCall json.RawMessage   `json:"function_call"`
-				Role         string            `json:"role"`
+				Content       json.RawMessage   `json:"content"`
+				Reasoning     json.RawMessage   `json:"reasoning_content"`
+				ReasoningText json.RawMessage   `json:"reasoning"`
+				Refusal       string            `json:"refusal"`
+				ToolCalls     []json.RawMessage `json:"tool_calls"`
+				FunctionCall  json.RawMessage   `json:"function_call"`
+				Role          string            `json:"role"`
 			} `json:"delta"`
 			FinishReason json.RawMessage `json:"finish_reason"`
 		} `json:"choices"`
@@ -55,12 +62,20 @@ func (s *Sniffer) Feed(line []byte) SniffResult {
 	if err := json.Unmarshal(payload, &frame); err != nil {
 		return SniffNothing
 	}
+	if nonEmptyJSON(frame.Error) {
+		return SniffFailed
+	}
 	activity := false
 	for _, ch := range frame.Choices {
-		if nonEmptyJSON(ch.Delta.Content) || len(ch.Delta.ToolCalls) > 0 || nonEmptyJSON(ch.Delta.FunctionCall) {
+		for _, call := range ch.Delta.ToolCalls {
+			if toolProgress(call) {
+				return SniffEffective
+			}
+		}
+		if chatProgress(ch.Delta.Content) || chatProgress(ch.Delta.Reasoning) || chatProgress(ch.Delta.ReasoningText) || strings.TrimSpace(ch.Delta.Refusal) != "" || toolProgress(ch.Delta.FunctionCall) {
 			return SniffEffective
 		}
-		if nonEmptyJSON(ch.Delta.Reasoning) || ch.Delta.Role != "" {
+		if ch.Delta.Role != "" {
 			activity = true
 		}
 		if nonEmptyJSON(ch.FinishReason) {
@@ -71,6 +86,34 @@ func (s *Sniffer) Feed(line []byte) SniffResult {
 		return SniffActivity
 	}
 	return SniffNothing
+}
+
+func toolProgress(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var t struct {
+		ID, Name, Arguments string
+		Function            struct{ Name, Arguments string }
+	}
+	return json.Unmarshal(raw, &t) == nil && strings.TrimSpace(t.ID+t.Name+t.Arguments+t.Function.Name+t.Function.Arguments) != ""
+}
+func chatProgress(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '"' {
+		return nonEmptyJSON(raw)
+	}
+	var parts []struct{ Text, Refusal string }
+	if json.Unmarshal(raw, &parts) == nil {
+		for _, p := range parts {
+			if strings.TrimSpace(p.Text+p.Refusal) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EffectiveBody reports whether a complete (non-stream) OpenAI chat response

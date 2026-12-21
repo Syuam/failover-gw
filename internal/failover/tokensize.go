@@ -11,19 +11,23 @@ import "encoding/json"
 func estimateInputTokens(body []byte) int {
 	var req struct {
 		Messages []struct {
-			Content json.RawMessage `json:"content"`
+			Content   json.RawMessage `json:"content"`
+			ToolCalls json.RawMessage `json:"tool_calls"`
 		} `json:"messages"`
-		Input json.RawMessage `json:"input"` // responses-api style, best effort
+		System       json.RawMessage `json:"system"`
+		Tools        json.RawMessage `json:"tools"`
+		Instructions json.RawMessage `json:"instructions"`
+		Input        json.RawMessage `json:"input"` // responses-api style, best effort
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return len(body) / 4 // unparseable: fall back to raw size
 	}
-	chars := 0
+	chars := len(req.System) + len(req.Tools) + len(req.Instructions)
 	for _, m := range req.Messages {
-		chars += contentChars(m.Content)
+		chars += contentChars(m.Content) + len(m.ToolCalls)
 	}
 	if len(req.Input) > 0 {
-		chars += contentChars(req.Input)
+		chars += len(req.Input) // nested Responses items may contain messages and tool outputs
 	}
 	if chars == 0 {
 		chars = len(body)

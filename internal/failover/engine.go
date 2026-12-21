@@ -15,10 +15,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Syuam/failover-gw/internal/config"
 	"github.com/Syuam/failover-gw/internal/metrics"
+	"github.com/Syuam/failover-gw/internal/quality"
 )
 
 const maxBody = 32 << 20
@@ -32,6 +34,18 @@ var ErrWindow = errors.New("pre-output window expired")
 // connection dying on write. These are cheap (milliseconds) and frequently
 // transient, the only network class worth an immediate same-upstream retry.
 var errPreHeader = errors.New("transport failed before response headers")
+
+// Local adapter errors may also have status 400. Only an actual HTTP
+// response from the supplier may trigger status-based failover.
+type upstreamStatus int
+
+func (s upstreamStatus) Error() string { return fmt.Sprintf("upstream status %d", int(s)) }
+
+func canSwitchUpstream(err error) bool {
+	var status upstreamStatus
+	return (errors.As(err, &status) && status >= 400 && status < 600) ||
+		(errors.Is(err, errPreHeader) && errors.Is(err, syscall.ECONNREFUSED))
+}
 
 // errLineTooLong marks a single upstream SSE line beyond the safety cap.
 var errLineTooLong = errors.New("upstream stream line exceeds 4MB cap")
@@ -66,6 +80,7 @@ const (
 	outcomeWindow
 	outcomeEmpty
 	outcomeDelivered
+	outcomeInterrupted
 	outcomeClientGone
 )
 
@@ -75,6 +90,8 @@ func (o hopOutcome) String() string {
 		return "window"
 	case outcomeEmpty:
 		return "empty"
+	case outcomeInterrupted:
+		return "interrupted"
 	case outcomeDelivered:
 		return "delivered"
 	case outcomeClientGone:
@@ -85,25 +102,37 @@ func (o hopOutcome) String() string {
 }
 
 type candidate struct {
-	target config.Target
-	up     config.Upstream
-	probe  bool // fail-open probe when every candidate is cooling
+	healthKey                string
+	stall                    time.Duration
+	outputStall, secondLimit time.Duration
+	target                   config.Target
+	up                       config.Upstream
+	breakerOff               bool // explicit per-key/model/channel override
+	probe                    bool // fail-open probe when every candidate is cooling
 }
 
 type Engine struct {
-	cfg     *config.Config
-	client  *http.Client
-	health  *Health
-	metrics *metrics.Registry
-	stats   *upstreamStats
-	sticky  *stickyMap
-	log     *slog.Logger
-	events  *eventLog
+	sharedGate  *admissionGate
+	sharedSpool *replayStore
+	windows     windows
+	audit       *quality.Store
+	gate        admissionGate
+	spool       replayStore
+	routeKeys   *keyStats
+	cfg         *config.Config
+	client      *http.Client
+	health      *Health
+	metrics     *metrics.Registry
+	stats       *upstreamStats
+	sticky      *stickyMap
+	homes       HomeStore
+	log         *slog.Logger
+	events      *eventLog
 	// store, when non-nil, receives every state mutation write-through so
 	// Redis mirrors memory in real time — restarts hydrate exact evidence
 	// instead of a seconds-stale snapshot. Writes are fire-and-logged:
 	// memory stays authoritative, a dead Redis never blocks traffic.
-	store StateWriter
+	store    StateWriter
 	keys     *keyStore
 	keyStats *keyStats
 	ts       *tsSampler
@@ -117,19 +146,18 @@ type StateWriter interface {
 	WriteStickyBetray(seed uint64, upstream string, expiresAt time.Time, ttl time.Duration)
 	WriteStickyForgive(seed uint64, upstream string, ttl time.Duration)
 	WriteStats(upstream string, sr, ttft float64, n uint64, lastObs time.Time, ttl time.Duration)
-	WriteKey(k KeyExport)
-	DeleteKey(id string)
 }
 
 func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *metrics.Registry, log *slog.Logger) *Engine {
 	if client == nil {
 		client = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
 				Proxy:               http.ProxyFromEnvironment,
 				DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 				ForceAttemptHTTP2:   true,
-				MaxIdleConns:        200,
-				MaxIdleConnsPerHost: 32,
+				MaxIdleConns:        max(200, cfg.LargeConcurrency),
+				MaxIdleConnsPerHost: max(32, min(512, cfg.LargeConcurrency)),
 				IdleConnTimeout:     90 * time.Second,
 			},
 		}
@@ -138,8 +166,11 @@ func NewEngine(cfg *config.Config, client *http.Client, health *Health, reg *met
 		log = slog.Default()
 	}
 	eng := &Engine{cfg: cfg, client: client, health: health, metrics: reg, stats: newUpstreamStats(cfg.EvidenceHalfLife.D()), sticky: newStickyMap(cfg.StickyTTL.D()), log: log, events: newEventLog(512),
-		keys: newKeyStore(), keyStats: newKeyStats(cfg.EvidenceHalfLife.D()),
+		routeKeys: newKeyStats(cfg.EvidenceHalfLife.D()), keys: newKeyStore(), keyStats: newKeyStats(cfg.EvidenceHalfLife.D()),
 		ts: newTsSampler(10*time.Second, 360)}
+	if cfg.SpoolDir != "" {
+		eng.spool.workers = make(chan struct{}, cfg.SpoolWorkers)
+	}
 	return eng
 }
 
@@ -159,14 +190,14 @@ func (e *Engine) KeyStats() *keyStats { return e.keyStats }
 
 // UpstreamView is one upstream's admin-dashboard projection.
 type UpstreamView struct {
-	Name           string  `json:"name"`
-	Kind           string  `json:"kind"`
-	BaseURL        string  `json:"base_url"`
-	Health         string  `json:"health"`
-	SuccessRate    float64 `json:"success_rate"`
-	TTFT           float64 `json:"ttft_seconds"`
-	Composite      float64 `json:"composite_score"`
-	HasEvidence    bool    `json:"has_evidence"`
+	Name        string  `json:"name"`
+	Kind        string  `json:"kind"`
+	BaseURL     string  `json:"base_url"`
+	Health      string  `json:"health"`
+	SuccessRate float64 `json:"success_rate"`
+	TTFT        float64 `json:"ttft_seconds"`
+	Composite   float64 `json:"composite_score"`
+	HasEvidence bool    `json:"has_evidence"`
 }
 
 // AdminUpstreams projects every configured upstream with health + evidence.
@@ -176,8 +207,12 @@ func (e *Engine) AdminUpstreams() []UpstreamView {
 	statsSnap := e.stats.Snapshot()
 	for _, u := range e.cfg.Upstreams {
 		health := "ok"
-		if s, known := snap[u.Name]; known {
-			health = s
+		prefix := e.breakerKey(config.Target{Upstream: u.Name})
+		for key, state := range snap {
+			if strings.HasPrefix(key, prefix) && state != "ok" {
+				health = "partial: " + strings.TrimPrefix(key, prefix) + " " + state
+				break
+			}
 		}
 		v := UpstreamView{Name: u.Name, Kind: u.Kind, BaseURL: u.BaseURL, Health: health}
 		if sc, ok := statsSnap[u.Name]; ok {
@@ -196,11 +231,18 @@ func (e *Engine) AdminUpstreams() []UpstreamView {
 
 // ModelView is one configured model's binding list with effective ranks.
 type ModelView struct {
-	Model   string            `json:"model"`
-	Targets []TargetView      `json:"targets"`
+	Candidates []TargetView `json:"candidates,omitempty"`
+	Effort     string       `json:"effort,omitempty"`
+	Base       string       `json:"base,omitempty"`
+	Model      string       `json:"model"`
+	Targets    []TargetView `json:"targets"`
 }
 
 type TargetView struct {
+	Source      string  `json:"source,omitempty"`
+	Inactive    bool    `json:"inactive,omitempty"`
+	WireModel   string  `json:"wire_model,omitempty"`
+	Effort      string  `json:"effort,omitempty"`
 	Upstream    string  `json:"upstream"`
 	Model       string  `json:"model"`
 	Priority    int     `json:"priority"`
@@ -212,12 +254,14 @@ type TargetView struct {
 func (e *Engine) AdminModels() []ModelView {
 	out := make([]ModelView, 0, len(e.cfg.Models))
 	for _, name := range e.cfg.ModelNames() {
-		mv := ModelView{Model: name}
+		mv := ModelView{Model: name, Candidates: e.candidates(name)}
+		mv.Base, mv.Effort = splitEffort(name)
 		for _, t := range e.cfg.Targets(name) {
-			mv.Targets = append(mv.Targets, TargetView{
+			wire, level := wireMapping(name, t.Model)
+			mv.Targets = append(mv.Targets, TargetView{WireModel: wire, Effort: level,
 				Upstream: t.Upstream, Model: t.Model, Priority: t.Priority,
-				EffRank:     float64(t.Priority) + e.cfg.PriorityWeight*e.stats.SR(t.Upstream),
-				SuccessRate: e.stats.SR(t.Upstream),
+				EffRank:     float64(t.Priority) + e.cfg.PriorityWeight*e.stats.SR(e.breakerKey(t)),
+				SuccessRate: e.stats.SR(e.breakerKey(t)),
 			})
 		}
 		out = append(out, mv)
@@ -242,18 +286,6 @@ func (e *Engine) statsSnapshotMap() map[string]float64 {
 	return out
 }
 
-// eventReqID derives a short correlation id for one request's event chain.
-func eventReqID(seed uint64, at time.Time) string {
-	h := seed ^ uint64(at.UnixNano())
-	const alpha = "0123456789abcdef"
-	var buf [8]byte
-	for i := 7; i >= 0; i-- {
-		buf[i] = alpha[h&0xf]
-		h >>= 4
-	}
-	return string(buf[:])
-}
-
 // AdminSeries returns the rolling time series for charts.
 func (e *Engine) AdminSeries(max int) []TimeSeriesBucket {
 	return e.ts.series(max)
@@ -273,24 +305,6 @@ func (e *Engine) AdminChain(reqID string) []Event {
 // AdminSticky lists live sticky memories.
 func (e *Engine) AdminSticky() []StickyView {
 	return e.sticky.adminList(time.Now())
-}
-
-// PersistKey write-throughs one key mutation.
-func (e *Engine) PersistKey(k *APIKey) {
-	if e.store == nil {
-		return
-	}
-	e.store.WriteKey(KeyExport{
-		ID: k.ID, Name: k.Name, Disabled: k.Disabled,
-		Bindings: append([]string(nil), k.Bindings...), CreatedAt: k.CreatedAt.Unix(),
-	})
-}
-
-// PersistKeyDelete write-throughs a key deletion.
-func (e *Engine) PersistKeyDelete(id string) {
-	if e.store != nil {
-		e.store.DeleteKey(id)
-	}
 }
 
 // AdminKeyMatrix builds the key×upstream success/priority matrix.
@@ -338,7 +352,6 @@ type StateReader interface {
 	HealthScan() ([]HealthExport, error)
 	StickyScan() ([]StickyExport, error)
 	StatsScanAll() ([]StatsExport, error)
-	KeysScan() ([]KeyExport, error)
 }
 
 // HydrateFrom loads live persisted state into memory at startup. Returns the
@@ -358,10 +371,6 @@ func (e *Engine) HydrateFrom(r StateReader) int {
 		e.stats.Import(items, now)
 		total += len(items)
 	}
-	if items, err := r.KeysScan(); err == nil && len(items) > 0 {
-		e.keys.Import(items)
-		total += len(items)
-	}
 	return total
 }
 
@@ -376,7 +385,6 @@ func (e *Engine) failTTL() time.Duration {
 // statsTTL bounds how long measured evidence may idle in Redis.
 func (e *Engine) statsTTL() time.Duration { return 24 * time.Hour }
 
-
 // ServeHTTP handles POST /v1/chat/completions.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	callerID, authed := e.callerKey(r)
@@ -384,23 +392,88 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid gateway key")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+	if r.ContentLength > maxRequest {
+		writeError(w, 413, "request body too large")
+		return
+	}
+	arrival := time.Now()
+	policy := e.windows.current.Load()
+	lease := e.acquire(r.Context(), r.ContentLength)
+	if lease == nil {
+		if r.Context().Err() == nil {
+			capacityError(w)
+		}
+		return
+	}
+	defer e.release(lease)
+	var body []byte
+	var err error
+	var file *replayFile
+	if lease.large != 0 && e.cfg.SpoolDir != "" {
+		file, err = e.capture(r)
+		if err != nil {
+			if r.Context().Err() == nil {
+				captureError(w, err)
+			}
+			return
+		}
+		defer file.commit()
+		select {
+		case e.spool.workers <- struct{}{}:
+		case <-r.Context().Done():
+			return
+		}
+		func() { defer func() { <-e.spool.workers }(); body, err = file.decode(r) }()
+		if err != nil {
+			captureError(w, err)
+			return
+		}
+	} else {
+		body, err = readRequest(r)
+	}
+	if err == nil && lease.large != 0 && (file == nil || file.size <= largeThreshold) && len(body) > 0 && len(body) <= largeThreshold {
+		e.shrink(lease, requestUnits(int64(len(body))), 0)
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "read request body failed")
 		return
 	}
-	if len(body) > maxBody {
+	if len(body) > maxRequest {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return
+	}
+	originalSize := len(body)
+	if file != nil {
+		originalSize = int(file.size)
+		if file.parts != nil {
+			r = r.WithContext(context.WithValue(r.Context(), partsKey{}, file.parts))
+		} else {
+			file.commit()
+		}
+	} else if originalSize > largeThreshold {
+		var parts *largeParts
+		body, parts, err = compactRequest(body, r.URL.Path)
+		if err != nil {
+			captureError(w, err)
+			return
+		}
+		r = r.WithContext(context.WithValue(r.Context(), partsKey{}, parts))
 	}
 	var meta struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
+		Effort string `json:"reasoning_effort"`
 	}
 	if err := json.Unmarshal(body, &meta); err != nil || meta.Model == "" {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	route, ok := e.effortRoute(meta.Model, meta.Effort)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "reasoning_effort conflicts with model suffix")
+		return
+	}
+	meta.Model = route
 
 	targets := e.cfg.Targets(meta.Model)
 	if len(targets) == 0 {
@@ -412,12 +485,20 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	//   2. upstream bindings — global pool carve for this key
 	//   3. per-model carve — upstream subset + priority override for exactly
 	//      this model, letting one key hold different failover chains per model
+	var breakerOff map[string]bool
+	groupName := "默认"
 	if callerID != "" {
-		if k, ok := e.keys.Get(callerID); ok {
+		if k, ok := e.keys.Get(callerID); !ok || k.Disabled {
+			writeError(w, http.StatusUnauthorized, "invalid gateway key")
+			return
+		} else {
+			groupName = k.Name
+			breakerOff = k.BreakerOff[meta.Model]
 			if !k.allowsModel(meta.Model) {
 				writeError(w, http.StatusForbidden, "model not available for this key")
 				return
 			}
+			targets = e.withAttached(meta.Model, targets, k.Models[meta.Model])
 			if len(k.Bindings) > 0 {
 				scoped := targets[:0]
 				for _, t := range targets {
@@ -459,22 +540,83 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	deadline := time.Now().Add(e.cfg.OrderTimeout.D())
-	seed := sessionSeed(body)
-	if callerID != "" {
-		// sticky namespaces per tenant so one user's thread never collides
-		// with another's identical opening
-		seed ^= callerSeedSalt(callerID)
+	parts, _ := r.Context().Value(partsKey{}).(*largeParts)
+	opaqueChat := parts != nil && parts.opaque && r.URL.Path == "/v1/chat/completions"
+	if opaqueChat || r.URL.Path == "/v1/responses" || r.URL.Path == "/v1/messages" {
+		var eligible []config.Target
+		for _, t := range targets {
+			up, ok := e.cfg.UpstreamByName(t.Upstream)
+			if ok && !(parts != nil && parts.opaque && up.ResponsesMode == "messages" && r.URL.Path == "/v1/responses") && supportsPath(up, t.Model, r.URL.Path, opaqueChat) {
+				eligible = append(eligible, t)
+			}
+		}
+		if len(eligible) == 0 {
+			if opaqueChat {
+				writeError(w, 413, "oversized Chat structure requires native Messages for this model")
+				return
+			}
+			writeError(w, 400, "requested protocol unavailable for this model")
+			return
+		}
+		targets = eligible
+	}
+	orderTimeout, stall := e.cfg.OrderTimeout.D(), e.cfg.StallTimeout.D()
+	if policy != nil && policy.Revision > 0 {
+		orderTimeout = time.Duration(policy.Policy.Order) * time.Second
+		stall = time.Duration(policy.Policy.Stall) * time.Second
+	}
+	deadline := arrival.Add(orderTimeout)
+	var seed uint64
+	if e.cfg.StickyTTL.D() > 0 && !e.sticky.control.disabled.Load() && len(targets) > 1 {
+		if p, _ := r.Context().Value(partsKey{}).(*largeParts); p != nil {
+			seed = p.seed
+		} else {
+			seed = sessionSeed(body)
+		}
+		seed = scopedSeed(r, seed, meta.Model, callerID)
 	}
 	inputTokens := estimateInputTokens(body)
-	order := e.plan(targets, seed, time.Now(), callerID)
+	if originalSize > largeThreshold {
+		inputTokens = max(inputTokens, originalSize/4)
+	}
+	home := e.routingHome(r.Context(), seed)
+	order := e.planWithHome(targets, seed, home, time.Now(), breakerOff, callerID, meta.Model)
+	if seed != 0 && len(order) > 1 {
+		e.sticky.control.eligible.Add(1)
+		if home == order[0].up.Name {
+			e.sticky.control.hits.Add(1)
+		}
+	}
 
 	start := time.Now()
-	reqID := eventReqID(seed, start)
+	reqID := eventReqID()
+	var chain *auditChain
+	if e.audit != nil {
+		chain = &auditChain{id: reqID, group: groupName, model: meta.Model}
+		r = r.WithContext(context.WithValue(r.Context(), auditKey{}, chain))
+		defer chain.finish(e.audit)
+	}
 	var lastErr error
+	notifyOff := false
 	lastStatus := 0
 	attempts := 0
+	failedStreams := map[string]bool{}
 	for _, cand := range order {
+		cand.stall = stall
+		if cand.stall <= 0 {
+			cand.stall = config.DefaultStallTimeout
+		}
+		cand.outputStall = time.Duration(e.cfg.OutputStallSeconds) * time.Second
+		cand.secondLimit = time.Duration(e.cfg.SecondGapSeconds) * time.Second
+		if cand.outputStall <= 0 {
+			cand.outputStall = 60 * time.Second
+		}
+		if cand.secondLimit <= 0 {
+			cand.secondLimit = 10 * time.Second
+		}
+		if policy != nil && policy.Revision > 0 {
+			cand.outputStall, cand.secondLimit = policy.outputWindows(cand.up.Name, meta.Model)
+		}
 		if r.Context().Err() != nil {
 			return
 		}
@@ -482,21 +624,50 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if remaining <= 0 {
 			break
 		}
-		// lazy singleflight arbitration at hop time: at most one in-flight
-		// hop may revalidate a failure-tainted upstream. Losing the race means
-		// another request is already paying the validation cost — move on and
-		// let the slot holder deliver the verdict. Clean upstreams pass
-		// through without any acquisition, so ordinary traffic never
-		// serializes. Fail-open probes skip arbitration by design.
-		if !cand.probe && !e.health.TryProbe(cand.up.Name, time.Now()) {
-			e.log.Info("revalidation slot held by another request, skipping",
-				"upstream", cand.up.Name)
-			continue
+		// Claim only when actually dialing; fallback probes share the same gate.
+		breaker := e.breakerKey(cand.target)
+		var ticket healthTicket
+		if !cand.breakerOff {
+			var admitted bool
+			ticket, admitted = e.health.begin(cand.healthKey, time.Now(), cand.probe)
+			if !admitted {
+				continue
+			}
+			cand.probe = ticket.probe
 		}
-		budget := min(e.windowFor(cand, meta.Stream, inputTokens), remaining)
+		var budget time.Duration
+		if policy != nil && policy.Revision > 0 {
+			budget = policy.budget(cand.up.Name, meta.Model, meta.Stream, inputTokens)
+		} else {
+			budget = e.windowFor(cand, meta.Stream, inputTokens)
+			if len(order) == 1 && !meta.Stream && cand.up.Window == 0 && cand.target.Window == 0 {
+				budget = max(budget, e.cfg.SingleNonStreamWindow.D())
+			}
+		}
+		// Never divide a hop by the number of remaining candidates.
+		budget = min(remaining, budget)
+		if e.cfg.StatusOrRefusedOnly {
+			// Sub has one absolute order deadline, including prior rejected hops.
+			budget = remaining
+		}
 		attempts++
 		hopStart := time.Now()
-		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget)
+		var firstOutput time.Time
+		outcome, status, err := e.hop(w, r, cand, meta.Model, meta.Stream, body, budget, &firstOutput)
+		if repeatRisk(err) {
+			failedStreams[cand.up.Name] = true
+		}
+		inputFault := err == streamFault("context_limit") || err == streamFault("rate_limit") || err == streamFault("invalid_request")
+		if chain != nil {
+			var first time.Duration
+			if !firstOutput.IsZero() {
+				first = firstOutput.Sub(hopStart)
+			}
+			chain.timing(first, inputTokens, budget, meta.Stream)
+		}
+		if cand.breakerOff && (status == 0 || status >= 500 || status == 200) {
+			notifyOff = true
+		}
 		if status != 0 {
 			lastStatus = status
 		}
@@ -512,19 +683,29 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// teach nothing about the upstream and are excluded.
 		switch outcome {
 		case outcomeDelivered:
-			e.stats.Observe(cand.up.Name, true, elapsed.Seconds())
+			// Only the winning hop contributes latency. Exclude generation after
+			// first effective output and downstream writes from routing scores.
+			ttft := firstOutput.Sub(hopStart).Seconds()
+			e.stats.Observe(breaker, true, ttft)
+			e.stats.Observe(cand.up.Name, true, ttft)
 			if callerID != "" {
-				e.keyStats.Observe(callerID, cand.up.Name, true, elapsed.Seconds())
+				e.keyStats.Observe(callerID, cand.up.Name, true, ttft)
+				e.routeKeys.Observe(callerID, breaker, true, ttft)
 			}
-		case outcomeWindow, outcomeEmpty, outcomeError:
-			if !requestFault(status) && status != http.StatusTooManyRequests {
+		case outcomeWindow, outcomeEmpty, outcomeError, outcomeInterrupted:
+			if !inputFault && !requestFault(status) && status != http.StatusTooManyRequests {
+				e.stats.Observe(breaker, false, 0)
 				e.stats.Observe(cand.up.Name, false, 0)
 				if callerID != "" {
 					e.keyStats.Observe(callerID, cand.up.Name, false, 0)
+					e.routeKeys.Observe(callerID, breaker, false, 0)
 				}
 			}
 		}
 		if e.store != nil {
+			if sr, ttft := e.stats.scoreAt(breaker, time.Now()); sr != 1 || ttft != 0 {
+				e.store.WriteStats(breaker, sr, ttft, 0, time.Now(), e.statsTTL())
+			}
 			if sr, ttft := e.stats.scoreAt(cand.up.Name, time.Now()); sr != 1 || ttft != 0 {
 				e.store.WriteStats(cand.up.Name, sr, ttft, 0, time.Now(), e.statsTTL())
 			}
@@ -539,7 +720,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				e.stats.CompositeScore(u.Name), "upstream", u.Name)
 		}
 		e.metrics.SetGauge("failover_upstream_effective_rank", "priority + weight*success-rate used for ordering",
-			float64(cand.target.Priority)+e.cfg.PriorityWeight*e.stats.SR(cand.up.Name), "upstream", cand.up.Name)
+			float64(cand.target.Priority)+e.cfg.PriorityWeight*e.stats.SR(breaker), "upstream", cand.up.Name, "model", meta.Model)
 		if outcome == outcomeDelivered {
 			_, ttft := e.stats.scoreAt(cand.up.Name, time.Now())
 			e.metrics.SetGauge("failover_upstream_ttft_seconds", "EWMA seconds to first effective byte",
@@ -556,68 +737,43 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// request, not the upstream, and 429 is backpressure: neither may push
 		// a provider into cooldown. Credential/quota faults (401/402/403) and
 		// 5xx do cool it down. A caller that hung up says nothing either.
-		skipCooldown := requestFault(status) || status == http.StatusTooManyRequests
+		skipCooldown := inputFault || requestFault(status) || status == http.StatusTooManyRequests
 		switch {
-		case cand.probe:
-			switch {
-			case outcome == outcomeDelivered:
-				e.health.Success(cand.up.Name)
-			case outcome == outcomeClientGone || skipCooldown:
-				// a probe says nothing about the upstream when the caller
-				// hung up or the request itself was rejected
-			default:
-				// Half-open breaker semantics: a failed probe re-cools the
-				// upstream with escalating backoff. Without this, an upstream
-				// whose cooldown merely expires would be treated as healthy by
-				// the next plan, and every single user request would pay the
-				// full pre-output window discovering it is still dead.
-				cooldown := e.health.Fail(cand.up.Name, time.Now())
-				if e.store != nil {
-					e.store.WriteHealthFail(cand.up.Name, 0, time.Now().Add(cooldown), e.failTTL())
-				}
-				e.log.Warn("probe hop failed, re-cooling",
-					"upstream", cand.up.Name, "outcome", outcome.String(),
-					"status", status, "cooldown", cooldown, "err", err)
+		case cand.breakerOff:
+			// Keep observations above, but do
+			// not change shared breaker/probe state owned by multi-route callers.
+			if outcome != outcomeDelivered && outcome != outcomeClientGone {
+				e.log.Warn("upstream failed, breaker disabled", "upstream", cand.up.Name, "model", cand.target.Model, "outcome", outcome.String(), "status", status)
 			}
-		case outcome == outcomeDelivered:
-			e.health.Success(cand.up.Name)
-			if e.store != nil {
-				e.store.WriteHealthSuccess(cand.up.Name)
-			}
-		case outcome == outcomeClientGone || skipCooldown:
-			// inconclusive for health purposes — but if this hop was the
-			// singleflight revalidation probe, release the probe slot so the
-			// next request may try again instead of waiting out the TTL
-			e.health.EndProbe(cand.up.Name)
-			e.log.Info("hop not counted against upstream",
-				"upstream", cand.up.Name, "outcome", outcome.String(), "status", status)
 		default:
 			now := time.Now()
-			cooldown := e.health.Fail(cand.up.Name, now)
-			e.events.add(Event{At: now, Kind: "cooling", Upstream: cand.up.Name,
-				Detail: cooldown.String(), Elapsed: float64(elapsed.Milliseconds()), Req: reqID})
-			if e.store != nil {
-				e.store.WriteHealthFail(cand.up.Name, 0, now.Add(cooldown), e.failTTL())
+			change := e.health.finish(ticket, now, outcome == outcomeDelivered, outcome == outcomeClientGone || skipCooldown)
+			if change.recovered {
+				if e.store != nil {
+					e.store.WriteHealthSuccess(cand.healthKey)
+				}
+				e.log.Info("breaker recovered", "upstream", cand.up.Name, "model", meta.Model, "group", groupName)
+			} else if change.cooldown > 0 {
+				e.events.add(Event{At: now, Kind: "cooling", Model: meta.Model, Upstream: cand.up.Name, Detail: change.cooldown.String(), Elapsed: float64(elapsed.Milliseconds()), Req: reqID})
+				if e.store != nil {
+					e.store.WriteHealthFail(cand.healthKey, change.trips, now.Add(change.cooldown), e.failTTL())
+				}
+				e.log.Warn("breaker opened", "upstream", cand.up.Name, "model", meta.Model, "group", groupName, "cooldown", change.cooldown, "status", status)
 			}
-			e.log.Warn("hop failed",
-				"upstream", cand.up.Name, "model", cand.target.Model,
-				"outcome", outcome.String(), "status", status,
-				"elapsed", elapsed.Round(time.Millisecond),
-				"cooldown", cooldown, "err", err)
 		}
 
 		// betrayal bookkeeping: a hop that failed THIS conversation mid-flight
 		// earns a never-return mark for the thread; surviving hops later in the
 		// same order prove the migration happened.
 		if seed != 0 && outcome != outcomeDelivered && outcome != outcomeClientGone &&
-			!requestFault(status) && status != http.StatusTooManyRequests {
+			!skipCooldown {
 			now := time.Now()
 			e.sticky.betray(seed, cand.up.Name, now)
 			if e.store != nil {
 				e.store.WriteStickyBetray(seed, cand.up.Name, now.Add(e.cfg.StickyTTL.D()), e.cfg.StickyTTL.D())
 			}
 		}
-		if outcome == outcomeDelivered {
+		if seed != 0 && outcome == outcomeDelivered {
 			e.sticky.forgive(seed, cand.up.Name)
 			if e.store != nil {
 				e.store.WriteStickyForgive(seed, cand.up.Name, e.cfg.StickyTTL.D())
@@ -629,8 +785,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.events.add(Event{At: time.Now(), Kind: "delivered", Upstream: cand.up.Name,
 				Model: meta.Model, Elapsed: float64(time.Since(start).Milliseconds()), Req: reqID})
 			e.ts.observe(time.Now(), cand.up.Name, true, float64(time.Since(start).Milliseconds()), e.statsSnapshotMap())
-			if e.cfg.StickyTTL.D() > 0 {
-				e.sticky.record(seed, cand.up.Name, time.Now())
+			if seed != 0 {
+				e.rememberHome(seed, cand.up.Name)
 				if e.store != nil {
 					e.store.WriteStickyHome(seed, cand.up.Name, e.cfg.StickyTTL.D())
 				}
@@ -638,12 +794,23 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.metrics.Inc("failover_requests_total", "Requests by result",
 				"model", meta.Model, "result", "delivered")
 			return
+		case outcomeInterrupted:
+			// Never replay committed content, but count this hop as a failure.
+			e.ts.observe(time.Now(), cand.up.Name, false, float64(time.Since(start).Milliseconds()), e.statsSnapshotMap())
+			e.metrics.Inc("failover_requests_total", "Requests by result", "model", meta.Model, "result", "interrupted")
+			return
 		case outcomeClientGone:
 			e.metrics.Inc("failover_requests_total", "Requests by result",
 				"model", meta.Model, "result", "client_gone")
 			return
 		}
 		lastErr = err
+		if e.cfg.StatusOrRefusedOnly && !canSwitchUpstream(err) {
+			// A previous rejected hop must not mask this terminal failure.
+			lastStatus = status
+			w.Header().Set("X-Failover-Retry", "exhausted")
+			break
+		}
 	}
 	e.metrics.Inc("failover_requests_total", "Requests by result",
 		"model", meta.Model, "result", "failed")
@@ -659,6 +826,22 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if requestFault(lastStatus) {
 		status = lastStatus
 		message = "request rejected by the configured upstreams"
+		if errors.Is(lastErr, errUnsupported) {
+			message = "unsupported or conflicting request options for this model"
+		}
+	}
+	// This engine reached a configured model chain, including when every
+	// eligible probe was busy. Never mark auth, admission or request errors.
+	if status == http.StatusBadGateway && len(order) > 0 && r.Context().Err() == nil {
+		w.Header().Set("X-Failover-Scope", "model")
+	}
+	w.Header().Del("X-Failover-Breaker")
+	if notifyOff && status == 502 && (lastStatus < 400 || lastStatus >= 500) {
+		w.Header().Set("X-Failover-Breaker", "off")
+	}
+	if status == 502 && meta.Stream && attempts == len(targets) && exhaustedLongPass(r.URL.Path, inputTokens, time.Since(start), len(targets), chain.withSingleSilentWindow(failedStreams, attempts)) {
+		w.Header().Set("X-Failover-Retry", "exhausted")
+		e.log.Info("long stream chain exhausted", "attempts", attempts)
 	}
 	writeError(w, status, message)
 }
@@ -708,14 +891,17 @@ func (e *Engine) windowFor(cand candidate, stream bool, inputTokens int) time.Du
 // up in constant time — the hot path stays memory-only.
 func (e *Engine) callerKey(r *http.Request) (string, bool) {
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if r.URL.Path == "/v1/messages" && got == "" {
+		got = r.Header.Get("X-Api-Key")
+	}
 	if e.cfg.MasterKey != "" && subtle.ConstantTimeCompare([]byte(got), []byte(e.cfg.MasterKey)) == 1 {
 		return "", true
 	}
 	if got == "" {
 		return "", e.cfg.MasterKey == ""
 	}
-	if k, ok := e.keys.Get(got); ok && !k.Disabled {
-		return got, true
+	if k, ok := e.keys.Get(KeyHandle(got)); ok && !k.Disabled {
+		return k.ID, true
 	}
 	return "", false
 }
@@ -725,6 +911,11 @@ func (e *Engine) authorized(r *http.Request) bool {
 	return ok
 }
 
+// Keep failures scoped to the physical model, including key-specific attachments.
+func (e *Engine) breakerKey(t config.Target) string {
+	return strconv.Itoa(len(t.Upstream)) + ":" + t.Upstream + ":" + t.Model
+}
+
 // plan orders candidates: healthy first, then (only when every candidate is
 // cooling) one fail-open probe per candidate, in the same priority order.
 // Inside one priority tier, measured evidence reorders candidates: the
@@ -732,15 +923,41 @@ func (e *Engine) authorized(r *http.Request) bool {
 // byte — goes first. Tiers are never crossed: priority is an operator's
 // cost/quality decision, measurement only breaks ties within it.
 func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time, callerID ...string) []candidate {
+	return e.planWithBreakers(targets, seed, now, nil, callerID...)
+}
+
+// Keep physical supplier statistics separate from the circuit identity.
+// Only a non-secret digest goes to persistence; health summaries omit it.
+func (e *Engine) scopedHealth(t config.Target, caller, model string) string {
+	return e.breakerKey(config.Target{Upstream: t.Upstream, Model: model}) + "|" + KeyHandle(strconv.Itoa(len(caller))+":"+caller+":"+t.Model)
+}
+func (e *Engine) planWithBreakers(targets []config.Target, seed uint64, now time.Time, off map[string]bool, callerID ...string) []candidate {
+	return e.planWithHome(targets, seed, e.sticky.home(seed, now), now, off, callerID...)
+}
+
+func (e *Engine) planWithHome(targets []config.Target, seed uint64, home string, now time.Time, off map[string]bool, callerID ...string) []candidate {
+	caller, model := "", ""
+	if len(callerID) > 0 {
+		caller = callerID[0]
+	}
+	if len(callerID) > 1 {
+		model = callerID[1]
+	}
 	var healthy, all []candidate
 	for _, t := range targets {
 		up, ok := e.cfg.UpstreamByName(t.Upstream)
 		if !ok {
 			continue
 		}
-		c := candidate{target: t, up: up}
+		c := candidate{target: t, up: up, breakerOff: off[t.Upstream]}
+		c.healthKey = e.breakerKey(t)
+		if model != "" {
+			c.healthKey = e.scopedHealth(t, caller, model)
+		}
 		all = append(all, c)
-		if ok, _ := e.health.Admit(t.Upstream, now); ok {
+		if c.breakerOff {
+			healthy = append(healthy, c)
+		} else if ok, _ := e.health.Admit(c.healthKey, now); ok {
 			healthy = append(healthy, c)
 		}
 	}
@@ -751,13 +968,9 @@ func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time, calle
 		}
 		order = all
 	}
-	caller := ""
-	if len(callerID) > 0 {
-		caller = callerID[0]
-	}
 	sort.SliceStable(order, func(i, j int) bool {
-		ei := float64(order[i].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, order[i].up.Name)
-		ej := float64(order[j].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, order[j].up.Name)
+		ei := float64(order[i].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, e.breakerKey(order[i].target))
+		ej := float64(order[j].target.Priority) + e.cfg.PriorityWeight*e.srFor(caller, e.breakerKey(order[j].target))
 		// deadband: reliability differences below noise keep the static order
 		// instead of oscillating on every EWMA update
 		if ei > ej+0.02 {
@@ -766,14 +979,14 @@ func (e *Engine) plan(targets []config.Target, seed uint64, now time.Time, calle
 		if ej > ei+0.02 {
 			return false
 		}
-		return e.stats.betterThan(order[i].up.Name, order[j].up.Name)
+		return e.stats.betterThan(e.breakerKey(order[i].target), e.breakerKey(order[j].target))
 	})
 	order = e.filterBetrayed(order, seed, now)
-	order = e.applySticky(order, seed, now)
+	order = e.applySticky(order, seed, home, now)
 	return order
 }
 
-// filterBetrayed removes upstreams that betrayed this conversation, as long
+// filterBetrayed demotes upstreams that betrayed this conversation, as long
 // as at least one innocent candidate remains. When every candidate is
 // tainted the thread has nowhere else to go and the marks are ignored —
 // a betrayal list must never cause an outage.
@@ -794,6 +1007,11 @@ func (e *Engine) filterBetrayed(order []candidate, seed uint64, now time.Time) [
 	if len(out) == 0 {
 		return order // nowhere innocent left: ignore the marks
 	}
+	for _, c := range order {
+		if betrayed[c.up.Name] {
+			out = append(out, c)
+		}
+	}
 	return out
 }
 
@@ -802,7 +1020,7 @@ func (e *Engine) filterBetrayed(order []candidate, seed uint64, now time.Time) [
 // inherits fleet wisdom instead of starting blind.
 func (e *Engine) srFor(caller, upstream string) float64 {
 	if caller != "" {
-		if sr, ok := e.keyStats.sr(caller, upstream); ok {
+		if sr, ok := e.routeKeys.sr(caller, upstream); ok {
 			return sr
 		}
 	}
@@ -825,12 +1043,11 @@ func callerSeedSalt(callerID string) uint64 {
 // the healthy order at all) or to a composite-score deficit beyond the
 // configured margin — a cache hit is worth a small reliability difference,
 // not a large one.
-func (e *Engine) applySticky(order []candidate, seed uint64, now time.Time) []candidate {
+func (e *Engine) applySticky(order []candidate, seed uint64, home string, now time.Time) []candidate {
 	if seed == 0 || e.cfg.StickyTTL.D() <= 0 || len(order) < 2 {
 		return order
 	}
-	home := e.sticky.home(seed, now)
-	if home == "" {
+	if home == "" || e.sticky.isBetrayed(seed, home, now) {
 		return order
 	}
 	homeIdx, homeProbe := -1, false
@@ -849,8 +1066,8 @@ func (e *Engine) applySticky(order []candidate, seed uint64, now time.Time) []ca
 	// stickiness is measured on reliability only: a slower-but-dependable
 	// home still beats a fast stranger because the cache hit pays for the
 	// speed difference; only a real reliability gap breaks the affinity
-	bestSR := e.stats.SR(order[0].up.Name)
-	homeSR := e.stats.SR(home)
+	bestSR := e.stats.SR(e.breakerKey(order[0].target))
+	homeSR := e.stats.SR(e.breakerKey(order[homeIdx].target))
 	if homeSR+e.cfg.StickyMargin < bestSR {
 		return order // home degraded beyond what a cache hit is worth
 	}
@@ -862,17 +1079,24 @@ func (e *Engine) applySticky(order []candidate, seed uint64, now time.Time) []ca
 }
 
 func (e *Engine) hop(w http.ResponseWriter, r *http.Request, cand candidate,
-	clientModel string, stream bool, body []byte, budget time.Duration) (hopOutcome, int, error) {
+	clientModel string, stream bool, body []byte, budget time.Duration, firstOutput *time.Time) (hopOutcome, int, error) {
 
 	stash := &retryAfterStash{}
 	fastUsed := 0
 	hopStart := time.Now()
 	for attempt := 0; attempt < 3; attempt++ {
-		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, budget, stash)
+		left := budget - time.Since(hopStart)
+		if left <= 0 {
+			return outcomeWindow, 0, ErrWindow
+		}
+		outcome, status, err := e.attempt(w, r, cand, clientModel, stream, body, left, stash, firstOutput)
 		// Probe hops skip every retry flavor: a probe is a disposable
 		// fail-open try, and failure already re-cools the upstream.
-		if !cand.probe && outcome != outcomeDelivered && outcome != outcomeClientGone {
+		if !e.cfg.StatusOrRefusedOnly && !e.cfg.SingleAttempt && !cand.probe && outcome != outcomeInterrupted && outcome != outcomeDelivered && outcome != outcomeClientGone {
 			if retriable, delay, fast := e.retryVerdict(status, err, attempt, time.Since(hopStart), stash, fastUsed); retriable {
+				if delay >= budget-time.Since(hopStart) {
+					return outcome, status, err
+				}
 				if fast {
 					fastUsed++
 				}
@@ -935,7 +1159,7 @@ func (e *Engine) retryVerdict(status int, err error, attempt int, elapsed time.D
 }
 
 func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
-	clientModel string, stream bool, body []byte, budget time.Duration, stash *retryAfterStash) (hopOutcome, int, error) {
+	clientModel string, stream bool, body []byte, budget time.Duration, stash *retryAfterStash, firstOutput *time.Time) (result hopOutcome, code int, cause error) {
 
 	hopCtx, cancel := context.WithCancelCause(r.Context())
 	timer := time.AfterFunc(budget, func() { cancel(ErrWindow) })
@@ -945,8 +1169,20 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 	}()
 
 	ad, err := adapterFor(cand.up.Kind)
+	if path := r.URL.Path; path == "/v1/messages" || path == "/v1/responses" {
+		base, _ := splitEffort(clientModel)
+		if path == "/v1/responses" && cand.up.ResponsesMode == "messages" {
+			ad = newResponsesBridge(base)
+		} else {
+			ad = &nativeAdapter{route: base, path: strings.TrimPrefix(path, "/v1"), version: r.Header.Get("Anthropic-Version"), beta: strings.Join(r.Header.Values("Anthropic-Beta"), ",")}
+		}
+	}
 	if err != nil {
 		return outcomeError, 0, err
+	}
+	if a, ok := ad.(*anthropicAdapter); ok {
+		a.beta = strings.Join(r.Header.Values("Anthropic-Beta"), ",")
+		a.version = r.Header.Get("Anthropic-Version")
 	}
 	req, err := ad.buildRequest(hopCtx, cand.up, cand.target.Model, body)
 	if err != nil {
@@ -955,7 +1191,28 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		}
 		return outcomeError, 0, fmt.Errorf("build request: %w", err)
 	}
+	if parts, ok := r.Context().Value(partsKey{}).(*largeParts); ok {
+		if err := parts.restore(req); err != nil {
+			return outcomeError, 400, err
+		}
+	}
+	// Only count actual outbound calls, including retries inside one hop.
+	var progress outputProgress
+	var observedStatus int
+	var transportErr error
+	if chain, _ := r.Context().Value(auditKey{}).(*auditChain); chain != nil {
+		started := time.Now()
+		defer func() {
+			if transportErr != nil {
+				chain.add(started, cand, observedStatus, result, transportErr)
+			} else {
+				chain.add(started, cand, observedStatus, result, cause)
+			}
+			progress.record(&chain.rows[len(chain.rows)-1], result, cand.secondLimit)
+		}()
+	}
 	resp, err := e.client.Do(req)
+	transportErr = err
 	if err != nil {
 		if r.Context().Err() != nil {
 			return outcomeClientGone, 0, r.Context().Err()
@@ -963,23 +1220,26 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		if errors.Is(context.Cause(hopCtx), ErrWindow) {
 			return outcomeWindow, 0, ErrWindow
 		}
-		return outcomeError, 0, fmt.Errorf("%w: %v", errPreHeader, err)
+		return outcomeError, 0, fmt.Errorf("%w: %w", errPreHeader, err)
 	}
+	observedStatus = resp.StatusCode
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if !e.cfg.StatusOrRefusedOnly {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			stash.set(resp.Header.Get("Retry-After"))
 		}
 		return outcomeError, resp.StatusCode,
-			fmt.Errorf("upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+			upstreamStatus(resp.StatusCode)
 	}
 
 	if !stream {
-		return e.nonStreamAttempt(w, cand, ad, resp.Body, hopCtx, r)
+		return e.nonStreamAttempt(w, cand, ad, clientModel, resp.Body, hopCtx, r, firstOutput)
 	}
-	return e.streamAttempt(w, cand, ad, resp.Body, hopCtx, r, timer)
+	return e.streamAttempt(w, cand, ad, clientModel, resp.Body, hopCtx, r, timer, firstOutput, &progress)
 }
 
 const maxSSELine = 4 << 20
@@ -1003,39 +1263,134 @@ func readSSELine(br *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// streamAttempt forwards the upstream stream only after the first effective
+// By default streamAttempt forwards the upstream stream only after the first effective
 // frame. Until then every byte stays in a local buffer, so a hop that dies or
 // times out is invisible to the client and can be safely replaced.
-func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter, body io.Reader,
-	hopCtx context.Context, r *http.Request, timer *time.Timer) (hopOutcome, int, error) {
+func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter, clientModel string, body io.Reader,
+	hopCtx context.Context, r *http.Request, timer *time.Timer, firstOutput *time.Time, progress *outputProgress) (hopOutcome, int, error) {
 
 	br := bufio.NewReaderSize(body, 64<<10)
 	var pending [][]byte
-	committed := false
+	immediate := e.cfg.StatusOrRefusedOnly
+	committed := immediate
+	if immediate {
+		// An upstream 200 is final for Sub. Keep protocol conversion and error
+		// sanitization, but never stage events or renew the order timer.
+		if p, _ := r.Context().Value(partsKey{}).(*largeParts); p != nil && p.file != nil {
+			p.file.commit()
+		}
+		if e.cfg.ExposeUpstream {
+			w.Header().Set("X-Failover-Upstream", cand.up.Name)
+		}
+		w.Header().Set("X-Failover-Retry", "exhausted")
+		writeSSEHeaders(w)
+		flush(w)
+	}
 	sawFinish := false
+	var pendingBytes int
+	var semanticAt time.Time
+	eofReason := streamFault("empty_eof")
+	interruption := streamErrorFrame(upstreamDiedMessage)
+	_, bridge := ad.(*responsesBridge)
+	if bridge {
+		interruption = nativeError("/responses")
+	}
+	if n, ok := ad.(*nativeAdapter); ok {
+		interruption = nativeError(n.path)
+	}
 
 	for {
 		line, readErr := readSSELine(br)
+		if errors.Is(context.Cause(hopCtx), ErrWindow) {
+			line = nil
+			readErr = ErrWindow
+		}
 		if len(line) > 0 {
-			if !sawFinish && hasFinishReason(line) {
+			if _, native := ad.(*nativeAdapter); !native && !bridge && !sawFinish && hasFinishReason(line) {
 				sawFinish = true
 			}
+			var declared string
+			if n, ok := ad.(*nativeAdapter); ok && !committed && n.path == "/responses" && clientModel == "gpt-6.2-sol" {
+				declared = n.event
+			}
 			result, frames := ad.feed(line)
-			if committed {
-				// Any upstream byte — even a blank keepalive — proves life.
-				timer.Reset(e.cfg.StallTimeout.D())
+			if !committed && semanticAt.IsZero() {
+				if n, ok := ad.(*nativeAdapter); ok && n.semantic && n.path == "/responses" && r.URL.Path == "/v1/responses" {
+					semanticAt = time.Now()
+				}
+			}
+			if !committed && (result == SniffTerminal || result == SniffFailed) && clientModel == "gpt-6.2-sol" && r.URL.Path == "/v1/responses" {
+				e.log.Info("responses preoutput evidence", "channel", cand.up.Name, "terminal", result == SniffTerminal, "summary", inspectTerminal(line, declared))
+			}
+			if !committed && result == SniffActivity && eofReason == "empty_eof" {
+				eofReason = "empty_metadata"
+			}
+			if !committed && result == SniffNothing && len(line) < 65536 && bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+				eofReason = classifyFrame(line, "non_sse_error")
+			}
+			if result == SniffFailed {
+				if !committed {
+					return outcomeError, 0, classifyFrame(line, "stream_protocol")
+				}
+				_, _ = w.Write(interruption)
+				flush(w)
+				return outcomeInterrupted, 0, errors.New("stream error after commit")
+			}
+			for i, frame := range frames {
+				frames[i] = canonicalResponse(frame, clientModel)
+			}
+			if immediate {
+				// Keep effective output latency distinct from early SSE delivery.
+				if result == SniffEffective || result == SniffComplete || result == SniffTerminal {
+					now := time.Now()
+					if firstOutput.IsZero() {
+						*firstOutput = now
+					}
+					if result != SniffTerminal {
+						progress.advance(now)
+					}
+				}
+			} else if committed {
+				now := time.Now()
+				if !progress.rearm(timer, cand, now, result == SniffEffective) {
+					_, _ = w.Write(interruption)
+					flush(w)
+					return outcomeInterrupted, 0, ErrWindow
+				}
+				if result != SniffEffective && isHeartbeat(line) {
+					progress.heartbeat = max(progress.heartbeat, now.Sub(progress.last))
+				}
 			}
 			if !committed {
+				for _, frame := range frames {
+					pendingBytes += len(frame)
+				}
+				if pendingBytes > 16<<20 || len(pending)+len(frames) > 65536 {
+					return outcomeError, 0, streamFault("preoutput_limit")
+				}
 				pending = append(pending, frames...)
 				switch result {
-				case SniffEffective:
+				case SniffEffective, SniffComplete:
+					now := time.Now()
+					if !progress.rearm(timer, cand, now, true) {
+						return outcomeWindow, 0, ErrWindow
+					}
+					*firstOutput = now
+					// Only the winning attempt may report a lead. Do not flush
+					// speculative frames or change the effective-output timer.
+					if !semanticAt.IsZero() {
+						w.Header().Set("X-Failover-Semantic-Lead-Ms", strconv.FormatInt(now.Sub(semanticAt).Milliseconds(), 10))
+					}
 					committed = true
-					// Re-arm the hop timer as a post-commit inactivity
-					// watchdog: once content reached the client the hop can
-					// no longer be replayed, but a silent mid-stream upstream
-					// must not hang the client forever.
-					timer.Reset(e.cfg.StallTimeout.D())
-					w.Header().Set("X-Failover-Upstream", cand.up.Name)
+					if p, _ := r.Context().Value(partsKey{}).(*largeParts); p != nil && p.file != nil {
+						p.file.commit()
+					}
+					if n, ok := ad.(*nativeAdapter); ok {
+						n.emitted = true
+					}
+					if e.cfg.ExposeUpstream {
+						w.Header().Set("X-Failover-Upstream", cand.up.Name)
+					}
 					writeSSEHeaders(w)
 					for _, frame := range pending {
 						if _, err := w.Write(frame); err != nil {
@@ -1044,8 +1399,11 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 					}
 					pending = nil
 					flush(w)
+					if result == SniffComplete {
+						return outcomeDelivered, 0, nil
+					}
 				case SniffTerminal:
-					return outcomeEmpty, 0, errors.New("stream ended before any content")
+					return outcomeEmpty, 0, classifyFrame(line, "empty_terminal")
 				}
 			} else {
 				for _, frame := range frames {
@@ -1056,7 +1414,7 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 				if len(frames) > 0 {
 					flush(w)
 				}
-				if result == SniffTerminal {
+				if result == SniffTerminal || result == SniffComplete {
 					return outcomeDelivered, 0, nil
 				}
 			}
@@ -1080,9 +1438,9 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 			// mid-sentence, which is worse than an explicit interruption.
 			e.log.Warn("upstream stream broke after delivery",
 				"upstream", cand.up.Name, "err", readErr)
-			_, _ = w.Write(streamErrorFrame(upstreamDiedMessage))
+			_, _ = w.Write(interruption)
 			flush(w)
-			return outcomeDelivered, 0, nil
+			return outcomeInterrupted, 0, readErr
 		}
 		if errors.Is(context.Cause(hopCtx), ErrWindow) {
 			return outcomeWindow, 0, ErrWindow
@@ -1091,6 +1449,9 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 	}
 	if committed {
 		if sawFinish {
+			if firstOutput.IsZero() {
+				*firstOutput = time.Now()
+			}
 			// content complete, terminator missing: close the stream
 			// properly instead of alarming the client — everything the
 			// answer needed already arrived.
@@ -1098,12 +1459,14 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 		} else {
 			// amputated mid-answer: unified truncation notice — the client
 			// must be able to tell "finished" from "interrupted".
-			_, _ = w.Write(streamErrorFrame(upstreamDiedMessage))
+			_, _ = w.Write(interruption)
+			flush(w)
+			return outcomeInterrupted, 0, io.ErrUnexpectedEOF
 		}
 		flush(w)
 		return outcomeDelivered, 0, nil
 	}
-	return outcomeEmpty, 0, errors.New("stream ended before any content")
+	return outcomeEmpty, 0, eofReason
 }
 
 // hasFinishReason detects a finish_reason carrying a non-null value in one
@@ -1118,10 +1481,13 @@ func hasFinishReason(line []byte) bool {
 		bytes.Contains(line, []byte(`"finish_reason":"`))
 }
 
-func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adapter, body io.Reader,
-	hopCtx context.Context, r *http.Request) (hopOutcome, int, error) {
+func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adapter, clientModel string, body io.Reader,
+	hopCtx context.Context, r *http.Request, firstOutput *time.Time) (hopOutcome, int, error) {
 
-	respBody, err := io.ReadAll(io.LimitReader(body, maxBody))
+	respBody, err := io.ReadAll(io.LimitReader(body, maxBody+1))
+	if len(respBody) > maxBody {
+		return outcomeError, 0, errors.New("oversized supplier response")
+	}
 	if err != nil {
 		if r.Context().Err() != nil {
 			return outcomeClientGone, 0, r.Context().Err()
@@ -1138,10 +1504,13 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adap
 	if err != nil {
 		return outcomeError, 0, err
 	}
-	w.Header().Set("X-Failover-Upstream", cand.up.Name)
+	if e.cfg.ExposeUpstream {
+		w.Header().Set("X-Failover-Upstream", cand.up.Name)
+	}
+	*firstOutput = time.Now()
 	writeJSONHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(converted); err != nil {
+	if _, err := w.Write(canonicalResponse(converted, clientModel)); err != nil {
 		return outcomeClientGone, 0, err
 	}
 	return outcomeDelivered, 0, nil

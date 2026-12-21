@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -21,14 +22,14 @@ import (
 func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.Handler {
 	mux := http.NewServeMux()
 	// CORS: the admin dashboard is a separate web app, so browsers need
-	// explicit permission for cross-origin calls. Scoped to admin/ops GET
+	// explicit permission for cross-origin calls. Scoped to admin/ops
 	// endpoints only — the completions path stays same-organization and
 	// master_key still guards everything, so this widens nothing.
 	cors := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -37,8 +38,18 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		}
 	}
 	mux.HandleFunc("POST /v1/chat/completions", eng.ServeHTTP)
+	mux.HandleFunc("POST /v1/messages", eng.ServeHTTP)
+	mux.HandleFunc("POST /v1/responses", eng.ServeHTTP)
 	guard := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/admin/") {
+				w.Header().Set("Cache-Control", "no-store")
+				if cfg.MasterKey == "" {
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin requires master_key"})
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			}
 			if cfg.MasterKey != "" {
 				got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 				if subtle.ConstantTimeCompare([]byte(got), []byte(cfg.MasterKey)) != 1 {
@@ -83,6 +94,9 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		reg.WriteProm(w)
 	}))
 
+	mux.HandleFunc("GET /admin/api/windows", cors(guard(eng.AdminWindows)))
+	mux.HandleFunc("PUT /admin/api/windows", cors(guard(eng.AdminWindows)))
+	mux.HandleFunc("GET /admin/api/quality", cors(guard(eng.AdminQuality)))
 	mux.HandleFunc("GET /admin/api/series", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"series": eng.AdminSeries(360)})
 	})))
@@ -93,7 +107,7 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 
 	// key management CRUD
 	mux.HandleFunc("GET /admin/api/keys", cors(guard(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"keys": keyList(eng)})
+		writeJSON(w, http.StatusOK, map[string]any{"keys": eng.Keys().List()})
 	})))
 	mux.HandleFunc("POST /admin/api/keys", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -105,26 +119,25 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 		}
 		k, err := eng.Keys().Create(in.Name)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			keyError(w, err)
 			return
 		}
-		eng.PersistKey(k)
 		// full token is shown exactly once, at creation
 		writeJSON(w, http.StatusOK, map[string]any{"key": k})
 	})))
 	mux.HandleFunc("POST /admin/api/keys/update", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			ID       string                           `json:"id"`
-			Name     *string                          `json:"name"`
-			Disabled *bool                            `json:"disabled"`
-			Bindings []string                         `json:"bindings"`
+			ID       string                            `json:"id"`
+			Name     *string                           `json:"name"`
+			Disabled *bool                             `json:"disabled"`
+			Bindings []string                          `json:"bindings"`
 			Models   map[string]failover.KeyModelScope `json:"models"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
 			return
 		}
-		ok := eng.Keys().Update(in.ID, func(k *failover.APIKey) {
+		err := eng.Keys().Update(in.ID, func(k *failover.APIKey) {
 			if in.Name != nil {
 				k.Name = *in.Name
 			}
@@ -138,14 +151,46 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 				k.Models = in.Models
 			}
 		})
-		if !ok {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+		if err != nil {
+			keyError(w, err)
 			return
 		}
-		if k, exists := eng.Keys().Get(in.ID); exists {
-			eng.PersistKey(k)
-		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+	mux.HandleFunc("POST /admin/api/keys/breaker", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID, Model, Upstream string
+			Enabled             *bool
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.ID == "" || in.Model == "" || in.Upstream == "" || in.Enabled == nil {
+			writeJSON(w, 400, map[string]any{"error": "missing breaker fields"})
+			return
+		}
+		if err := eng.SetBreaker(in.ID, in.Model, in.Upstream, *in.Enabled); err != nil {
+			if err == failover.ErrUnavailable {
+				writeJSON(w, 409, map[string]any{"error": "route no longer available"})
+				return
+			}
+			keyError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"enabled": *in.Enabled})
+	})))
+	mux.HandleFunc("POST /admin/api/keys/attach", cors(guard(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ ID, Model, Upstream, Mapped string }
+		if json.NewDecoder(r.Body).Decode(&in) != nil || in.ID == "" || in.Model == "" || in.Upstream == "" || in.Mapped == "" {
+			writeJSON(w, 400, map[string]any{"error": "missing attachment fields"})
+			return
+		}
+		if err := eng.Attach(in.ID, in.Model, in.Upstream, in.Mapped); err != nil {
+			if err == failover.ErrUnavailable {
+				writeJSON(w, 409, map[string]any{"error": "candidate no longer available"})
+				return
+			}
+			keyError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
 	})))
 	mux.HandleFunc("POST /admin/api/keys/delete", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -155,11 +200,10 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "id required"})
 			return
 		}
-		if !eng.Keys().Delete(in.ID) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+		if err := eng.Keys().Delete(in.ID); err != nil {
+			keyError(w, err)
 			return
 		}
-		eng.PersistKeyDelete(in.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})))
 	mux.HandleFunc("GET /admin/api/matrix", cors(guard(func(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +215,7 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 	mux.HandleFunc("OPTIONS /admin/api/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
 		w.WriteHeader(http.StatusNoContent)
 	})
 
@@ -182,9 +226,8 @@ func New(cfg *config.Config, eng *failover.Engine, reg *metrics.Registry) http.H
 	mux.HandleFunc("GET /admin/api/models", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"models": eng.AdminModels()})
 	})))
-	mux.HandleFunc("GET /admin/api/sticky", cors(guard(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"sticky": eng.AdminSticky()})
-	})))
+	mux.HandleFunc("GET /admin/api/sticky", cors(guard(eng.StickyAdmin)))
+	mux.HandleFunc("PUT /admin/api/sticky", cors(guard(eng.StickyAdmin)))
 	mux.HandleFunc("GET /admin/api/events", cors(guard(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"events": eng.Events().Recent(200)})
 	})))
@@ -236,27 +279,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// keyList projects keys with full ids — this endpoint is itself behind the
-// master key, so masking here would only break edit operations without
-// protecting anything. Display-level masking stays a frontend concern.
-func keyList(eng *failover.Engine) []map[string]any {
-	out := []map[string]any{}
-	for _, k := range eng.Keys().List() {
-		out = append(out, map[string]any{
-			"id":         k.ID,
-			"name":       k.Name,
-			"disabled":   k.Disabled,
-			"bindings":   k.Bindings,
-			"models":     k.Models,
-			"created_at": k.CreatedAt,
-		})
+func keyError(w http.ResponseWriter, err error) {
+	if err == failover.ErrKeyNotFound {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+		return
 	}
-	return out
-}
-
-func maskKeyID(id string) string {
-	if len(id) <= 12 {
-		return id
-	}
-	return id[:8] + "…" + id[len(id)-4:]
+	slog.Error("key mutation failed", "err", err)
+	writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key mutation failed"})
 }

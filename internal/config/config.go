@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,11 +42,15 @@ func (d Duration) D() time.Duration { return time.Duration(d) }
 // Upstream is one provider endpoint. BaseURL is the API root, e.g.
 // https://api.example.com/v1 (no trailing slash, no /chat/completions).
 type Upstream struct {
-	Name    string            `yaml:"name"`
-	Kind    string            `yaml:"kind"` // openai (anthropic, gemini planned)
-	BaseURL string            `yaml:"base_url"`
-	APIKey  string            `yaml:"api_key"`
-	Headers map[string]string `yaml:"headers"`
+	// Optional exact catalog of native Messages models. nil retains legacy autodetection.
+	MessageModels []string `yaml:"message_models"`
+	// Override provider defaults for /responses: native, messages, disabled.
+	ResponsesMode string            `yaml:"responses_mode"`
+	Name          string            `yaml:"name"`
+	Kind          string            `yaml:"kind"` // openai (anthropic, gemini planned)
+	BaseURL       string            `yaml:"base_url"`
+	APIKey        string            `yaml:"api_key"`
+	Headers       map[string]string `yaml:"headers"`
 	// Window overrides the global pre-output window for every hop to this
 	// upstream. Use it for providers that are slow to first token on large
 	// contexts — a hard 30s budget would false-kill them and, worse, cascade:
@@ -66,7 +72,21 @@ type Target struct {
 }
 
 type Config struct {
-	Listen string `yaml:"listen"`
+	// Only change upstream on HTTP 4xx/5xx or a refused connection.
+	StatusOrRefusedOnly bool `yaml:"status_or_refused_only"`
+	// Deprecated: parsed for compatibility, never split a deadline across candidates.
+	StreamBudget     Duration `yaml:"stream_budget"`
+	SingleAttempt    bool     `yaml:"single_attempt"`
+	AdmissionUnits   int64    `yaml:"admission_units"`
+	UploadTimeout    Duration `yaml:"upload_timeout"`
+	MaxInflight      int      `yaml:"max_inflight"`
+	SpoolDir         string   `yaml:"spool_dir"`
+	SpoolMaxMiB      int64    `yaml:"spool_max_mib"`
+	SpoolWorkers     int      `yaml:"spool_workers"`
+	LargeConcurrency int      `yaml:"large_concurrency"` // zero preserves the single-slot default
+	AdmissionQueue   int      `yaml:"admission_queue"`
+	AdmissionWait    Duration `yaml:"admission_wait"`
+	Listen           string   `yaml:"listen"`
 	// MasterKey protects the gateway itself; empty disables auth (put it
 	// behind your billing gateway and firewall instead).
 	MasterKey string `yaml:"master_key"`
@@ -75,22 +95,27 @@ type Config struct {
 	// effective token. Once content reaches the client a hop is never retried.
 	Window          Duration `yaml:"window"`
 	NonStreamWindow Duration `yaml:"nonstream_window"`
-	OrderTimeout    Duration `yaml:"order_timeout"`
+	// Optional longer budget when no alternative exists. Still bounded by OrderTimeout.
+	SingleNonStreamWindow Duration `yaml:"single_nonstream_window"`
+	// Debug only. Never disclose provider names by default.
+	ExposeUpstream bool     `yaml:"expose_upstream"`
+	OrderTimeout   Duration `yaml:"order_timeout"`
 
 	// StallTimeout watchdogs upstream inactivity AFTER content commit:
 	// once the first visible byte reached the client the hop can no longer
 	// be replayed, but the upstream may still die mid-stream. Without a
 	// watchdog such a stream would hang forever. Any upstream byte —
 	// including whitespace and ping frames — resets the watchdog.
-	StallTimeout Duration `yaml:"stall_timeout"`
+	StallTimeout       Duration `yaml:"stall_timeout"`
+	OutputStallSeconds int      `yaml:"output_stall_seconds"`
+	SecondGapSeconds   int      `yaml:"second_gap_seconds"`
 
 	CooldownBase Duration `yaml:"cooldown_base"`
 	CooldownMax  Duration `yaml:"cooldown_max"`
 
 	// RedisURL enables optional state persistence: cooldowns, sticky sessions
 	// and measured evidence survive restarts. Memory stays authoritative —
-	// Redis is a cold snapshot store, flushed every few seconds and hydrated
-	// at startup. Empty disables persistence entirely (pure in-memory).
+	// Redis is hydrated at startup. Key configuration always uses SQLite.
 	RedisURL string `yaml:"redis_url"`
 
 	// Session affinity: remember which upstream recently served a
@@ -137,19 +162,21 @@ type Config struct {
 
 	Upstreams []Upstream          `yaml:"upstreams"`
 	Models    map[string][]Target `yaml:"models"`
+	// Inactive capabilities are display-only; never eligible for routing.
+	Inactive map[string][]Target `yaml:"inactive"`
 }
 
 const (
-	DefaultListen          = ":8080"
-	DefaultWindow          = 30 * time.Second
-	DefaultNonStreamWindow = 180 * time.Second
-	DefaultOrderTimeout    = 360 * time.Second
-	DefaultStallTimeout    = 60 * time.Second
-	DefaultCooldownBase    = 30 * time.Second
-	DefaultCooldownMax     = 2 * time.Minute
-	DefaultStickyTTL       = 30 * time.Minute
-	DefaultStickyMargin    = 0.15
-	DefaultPriorityWeight  = 2.0
+	DefaultListen           = ":8080"
+	DefaultWindow           = 30 * time.Second
+	DefaultNonStreamWindow  = 180 * time.Second
+	DefaultOrderTimeout     = 1800 * time.Second
+	DefaultStallTimeout     = 60 * time.Second
+	DefaultCooldownBase     = 10 * time.Second
+	DefaultCooldownMax      = time.Minute
+	DefaultStickyTTL        = 30 * time.Minute
+	DefaultStickyMargin     = 0.15
+	DefaultPriorityWeight   = 2.0
 	DefaultEvidenceHalfLife = 10 * time.Minute
 	DefaultWindowPer1K      = 2 * time.Second
 	DefaultWindowMaxExtra   = 120 * time.Second
@@ -163,10 +190,19 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Parse(raw)
+}
+func Parse(raw []byte) (*Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal([]byte(os.ExpandEnv(string(raw))), &cfg); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+	dec := yaml.NewDecoder(strings.NewReader(os.ExpandEnv(string(raw))))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("invalid config syntax or unknown field")
 	}
+	if dec.Decode(new(any)) != io.EOF {
+		return nil, fmt.Errorf("expected one config document")
+	}
+
 	cfg.applyDefaults()
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -189,6 +225,12 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StallTimeout <= 0 {
 		c.StallTimeout = Duration(DefaultStallTimeout)
+	}
+	if c.OutputStallSeconds == 0 {
+		c.OutputStallSeconds = 60
+	}
+	if c.SecondGapSeconds == 0 {
+		c.SecondGapSeconds = 10
 	}
 	if c.StickyTTL < 0 {
 		c.StickyTTL = 0
@@ -232,6 +274,35 @@ func (c *Config) validate() error {
 		return fmt.Errorf("no upstreams configured")
 	}
 	seen := map[string]bool{}
+	if c.OutputStallSeconds < 0 || c.OutputStallSeconds > 600 || c.SecondGapSeconds < 0 || c.SecondGapSeconds > 600 {
+		return fmt.Errorf("invalid output_stall_seconds or second_gap_seconds")
+	}
+	if c.UploadTimeout < 0 {
+		return fmt.Errorf("invalid upload_timeout")
+	}
+	if c.SpoolDir != "" {
+		if c.UploadTimeout == 0 {
+			c.UploadTimeout = Duration(120 * time.Second)
+		}
+		if !filepath.IsAbs(c.SpoolDir) || c.SpoolWorkers < 1 || c.SpoolWorkers > 256 || c.SpoolMaxMiB < 64 || c.SpoolMaxMiB > 1<<30 || c.AdmissionUnits < 24 {
+			return fmt.Errorf("require absolute spool_dir, spool_workers 1..256, spool_max_mib 64..1073741824 and admission_units >=24")
+		}
+		info, err := os.Stat(c.SpoolDir)
+		if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return fmt.Errorf("spool_dir must be an existing private directory (0700)")
+		}
+	} else if c.SpoolMaxMiB != 0 || c.SpoolWorkers != 0 || c.LargeConcurrency > 64 {
+		return fmt.Errorf("large_concurrency above 64 or spool settings require spool_dir")
+	}
+	if c.MaxInflight < 0 || c.MaxInflight > 1000000 {
+		return fmt.Errorf("invalid max_inflight")
+	}
+	if c.LargeConcurrency < 0 || c.LargeConcurrency > 65536 || c.AdmissionQueue < 0 || c.AdmissionQueue > 256 || c.AdmissionWait < 0 || c.AdmissionWait.D() > 10*time.Second || (c.AdmissionQueue == 0) != (c.AdmissionWait == 0) {
+		return fmt.Errorf("invalid large_concurrency (0..65536) or admission_queue/admission_wait (enable together, max 256/10s)")
+	}
+	if c.StreamBudget < 0 || c.StreamBudget > c.OrderTimeout || c.AdmissionUnits < 0 || c.AdmissionUnits > 0 && c.AdmissionUnits < 24 {
+		return fmt.Errorf("invalid stream_budget or admission_units")
+	}
 	for i := range c.Upstreams {
 		u := &c.Upstreams[i]
 		if u.Name == "" {
@@ -243,6 +314,11 @@ func (c *Config) validate() error {
 		seen[u.Name] = true
 		if u.Kind == "" {
 			u.Kind = "openai"
+		}
+		switch u.ResponsesMode {
+		case "", "messages", "disabled", "native":
+		default:
+			return fmt.Errorf("upstream %q: invalid responses_mode", u.Name)
 		}
 		switch u.Kind {
 		case "openai", "anthropic":
