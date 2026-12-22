@@ -15,6 +15,7 @@ import (
 // endpoints native when PR selects them; never silently discard input items,
 // cache controls, thinking signatures or built-in tools in a Chat conversion.
 type nativeAdapter struct {
+	lastEvent                         string
 	path, version, beta, event, route string
 	emitted, compactDone              bool
 	semantic                          bool // current validated Responses frame, independent of commit eligibility
@@ -243,6 +244,7 @@ func (n *nativeAdapter) feed(line []byte) (SniffResult, [][]byte) {
 		Error    json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(data, &event) != nil {
+		n.lastEvent = "unparsed"
 		return SniffNothing, nil
 	}
 	if n.event != "" && event.Type != "" && n.event != event.Type {
@@ -252,6 +254,7 @@ func (n *nativeAdapter) feed(line []byte) (SniffResult, [][]byte) {
 		event.Type = n.event
 	}
 	n.event = ""
+	n.lastEvent = evidenceTag(event.Type)
 	if nonEmptyJSON(event.Error) || event.Type == "error" || event.Type == "response.failed" || event.Type == "response.cancelled" {
 		return SniffFailed, [][]byte{nativeError(n.path)}
 	}

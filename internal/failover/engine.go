@@ -1200,17 +1200,21 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 	var progress outputProgress
 	var observedStatus int
 	var transportErr error
-	if chain, _ := r.Context().Value(auditKey{}).(*auditChain); chain != nil {
-		started := time.Now()
-		defer func() {
+	chain, _ := r.Context().Value(auditKey{}).(*auditChain)
+	started := time.Now()
+	defer func() {
+		if chain != nil {
+			auditErr := cause
 			if transportErr != nil {
-				chain.add(started, cand, observedStatus, result, transportErr)
-			} else {
-				chain.add(started, cand, observedStatus, result, cause)
+				auditErr = transportErr
 			}
+			chain.add(started, cand, observedStatus, result, auditErr)
 			progress.record(&chain.rows[len(chain.rows)-1], result, cand.secondLimit)
-		}()
-	}
+		}
+		if stream && e.cfg.StatusOrRefusedOnly && (result == outcomeInterrupted || result == outcomeClientGone || result == outcomeWindow) {
+			e.logStreamFailure(chain, &progress, result, cause, started, *firstOutput, budget, cand.up.Name, clientModel, observedStatus)
+		}
+	}()
 	resp, err := e.client.Do(req)
 	transportErr = err
 	if err != nil {
@@ -1313,7 +1317,32 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 			if n, ok := ad.(*nativeAdapter); ok && !committed && n.path == "/responses" && clientModel == "gpt-6.2-sol" {
 				declared = n.event
 			}
+			if immediate {
+				switch a := ad.(type) {
+				case *nativeAdapter:
+					declared = a.event
+				case *responsesBridge:
+					declared = a.event
+				case *anthropicAdapter:
+					declared = a.lastEvent
+				}
+			}
 			result, frames := ad.feed(line)
+			if immediate {
+				if bytes.HasPrefix(bytes.TrimSpace(line), []byte("data:")) {
+					progress.diag.lastData = time.Now()
+					if n, ok := ad.(*nativeAdapter); ok {
+						progress.diag.last = n.lastEvent
+					} else if declared != "" {
+						progress.diag.last = evidenceTag(declared)
+					} else {
+						progress.diag.last = "data"
+					}
+				}
+				if result == SniffFailed {
+					progress.diag.failed(line, declared)
+				}
+			}
 			if !committed && semanticAt.IsZero() {
 				if n, ok := ad.(*nativeAdapter); ok && n.semantic && n.path == "/responses" && r.URL.Path == "/v1/responses" {
 					semanticAt = time.Now()
@@ -1436,8 +1465,9 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 			// unified error frame marking the truncation — a silently
 			// truncated stream looks like a finished answer that stopped
 			// mid-sentence, which is worse than an explicit interruption.
-			e.log.Warn("upstream stream broke after delivery",
-				"upstream", cand.up.Name, "err", readErr)
+			if !immediate {
+				e.log.Warn("upstream stream broke after delivery", "upstream", cand.up.Name, "err", readErr)
+			}
 			_, _ = w.Write(interruption)
 			flush(w)
 			return outcomeInterrupted, 0, readErr
@@ -1461,6 +1491,9 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 			// must be able to tell "finished" from "interrupted".
 			_, _ = w.Write(interruption)
 			flush(w)
+			if immediate {
+				progress.diag.reason = "upstream_early_eof"
+			}
 			return outcomeInterrupted, 0, io.ErrUnexpectedEOF
 		}
 		flush(w)

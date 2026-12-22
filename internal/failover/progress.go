@@ -10,6 +10,7 @@ import (
 
 // Only the streaming reader mutates this state. No frames or user data survive.
 type outputProgress struct {
+	diag                       streamDiagnostic
 	last                       time.Time
 	count                      int
 	second, longest, heartbeat time.Duration
