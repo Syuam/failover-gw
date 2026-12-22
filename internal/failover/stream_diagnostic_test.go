@@ -43,7 +43,11 @@ func TestSubDiagnosticWire(t *testing.T) {
 			req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"SECRET","model":"m","stream":true}`))
 			w := httptest.NewRecorder()
 			e.ServeHTTP(w, req)
-			if w.Code != 200 || !strings.Contains(w.Body.String(), upstreamDiedMessage) || strings.Contains(w.Body.String()+logs.String(), "SECRET") {
+			wireOK := strings.Contains(w.Body.String(), upstreamDiedMessage)
+			if tc.reason == "upstream_early_eof" {
+				wireOK = w.Body.String() == tc.body+"\n\n"
+			}
+			if w.Code != 200 || !wireOK || strings.Contains(w.Body.String()+logs.String(), "SECRET") {
 				t.Fatalf("unexpected wire or log for %s", tc.name)
 			}
 			var entry map[string]any

@@ -15,7 +15,6 @@ import (
 // endpoints native when PR selects them; never silently discard input items,
 // cache controls, thinking signatures or built-in tools in a Chat conversion.
 type nativeAdapter struct {
-	allowExtensions                   bool // Sub native Responses only
 	lastEvent                         string
 	path, version, beta, event, route string
 	emitted, compactDone              bool
@@ -228,9 +227,6 @@ func (n *nativeAdapter) convertBody(body []byte) ([]byte, error) {
 func (n *nativeAdapter) feed(line []byte) (SniffResult, [][]byte) {
 	n.semantic = false
 	raw := bytes.TrimSpace(line)
-	if n.allowExtensions && len(raw) == 0 {
-		n.event = ""
-	}
 	if name, ok := bytes.CutPrefix(raw, []byte("event:")); ok {
 		n.event = string(bytes.TrimSpace(name))
 		return SniffActivity, nil
@@ -265,25 +261,12 @@ func (n *nativeAdapter) feed(line []byte) (SniffResult, [][]byte) {
 	if event.Type == "" || strings.ContainsAny(event.Type, "\r\n") {
 		return SniffNothing, nil
 	}
-	// Transport metadata is neither output nor an API failure.
+	// Codex transport metadata is neither output nor an API failure.
 	if n.path == "/responses" {
 		switch event.Type {
 		case "codex.rate_limits", "codex.response.metadata", "responsesapi.websocket_timing":
 			return SniffActivity, nil
 		}
-	}
-	// Vendor events outside the Responses namespace are not model output.
-	// Drop them before forwarding so private metadata cannot reach clients.
-	// Keep rejecting explicit failures and recognizable Messages frames.
-	if n.allowExtensions && !strings.HasPrefix(event.Type, "response.") {
-		switch event.Type {
-		case "message_start", "message_delta", "message_stop", "content_block_start", "content_block_delta", "content_block_stop", "chat.completion.chunk":
-			return SniffFailed, [][]byte{nativeError(n.path)}
-		}
-		if nonEmptyJSON(event.Response.Error) || event.Response.Status == "failed" || event.Response.Status == "cancelled" {
-			return SniffFailed, [][]byte{nativeError(n.path)}
-		}
-		return SniffActivity, nil
 	}
 	// Reject cross-protocol SSE before any incompatible bytes can commit.
 	if (n.path == "/responses") != strings.HasPrefix(event.Type, "response.") {

@@ -100,7 +100,7 @@ func TestSubImmediateResponses(t *testing.T) {
 			t.Fatal(err)
 		}
 		reader := bufio.NewReader(resp.Body)
-		for _, want := range []string{"response.created", "response.output_item.added"} {
+		for _, want := range []string{"sub2api.timing", "vendor.future", "response.created", "response.output_item.added"} {
 			event, err := reader.ReadString('\n')
 			if err != nil || !strings.Contains(event, want) {
 				t.Fatal(event, err)

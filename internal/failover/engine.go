@@ -1174,7 +1174,7 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		if path == "/v1/responses" && cand.up.ResponsesMode == "messages" {
 			ad = newResponsesBridge(base)
 		} else {
-			ad = &nativeAdapter{allowExtensions: e.cfg.StatusOrRefusedOnly && path == "/v1/responses", route: base, path: strings.TrimPrefix(path, "/v1"), version: r.Header.Get("Anthropic-Version"), beta: strings.Join(r.Header.Values("Anthropic-Beta"), ",")}
+			ad = &nativeAdapter{route: base, path: strings.TrimPrefix(path, "/v1"), version: r.Header.Get("Anthropic-Version"), beta: strings.Join(r.Header.Values("Anthropic-Beta"), ",")}
 		}
 	}
 	if err != nil {
@@ -1289,6 +1289,9 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 		w.Header().Set("X-Failover-Retry", "exhausted")
 		writeSSEHeaders(w)
 		flush(w)
+		if sameProtocol(ad) {
+			return relaySubStream(w, br, ad, hopCtx, r, firstOutput, progress)
+		}
 	}
 	sawFinish := false
 	var pendingBytes int
@@ -1530,12 +1533,20 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adap
 		}
 		return outcomeError, 0, err
 	}
-	if !ad.effectiveBody(respBody) {
-		return outcomeEmpty, 0, errors.New("empty completion body")
-	}
-	converted, err := ad.convertBody(respBody)
-	if err != nil {
-		return outcomeError, 0, err
+	converted := respBody
+	if e.cfg.StatusOrRefusedOnly && sameProtocol(ad) {
+		if explicitFailure(respBody, "") {
+			return outcomeError, 0, errors.New("upstream error envelope")
+		}
+	} else {
+		if !ad.effectiveBody(respBody) {
+			return outcomeEmpty, 0, errors.New("empty completion body")
+		}
+		converted, err = ad.convertBody(respBody)
+		if err != nil {
+			return outcomeError, 0, err
+		}
+		converted = canonicalResponse(converted, clientModel)
 	}
 	if e.cfg.ExposeUpstream {
 		w.Header().Set("X-Failover-Upstream", cand.up.Name)
@@ -1543,7 +1554,7 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adap
 	*firstOutput = time.Now()
 	writeJSONHeaders(w)
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(canonicalResponse(converted, clientModel)); err != nil {
+	if _, err := w.Write(converted); err != nil {
 		return outcomeClientGone, 0, err
 	}
 	return outcomeDelivered, 0, nil
