@@ -94,7 +94,7 @@ func (e *Engine) capture(r *http.Request) (out *replayFile, err error) {
 		return nil, errStorage
 	}
 	limit := e.cfg.SpoolMaxMiB << 20
-	if r.ContentLength > maxRequest {
+	if r.ContentLength > maxRequest && !e.cfg.StatusOrRefusedOnly {
 		return nil, errSize
 	}
 	if r.ContentLength > 0 && !f.reserve(r.ContentLength, limit) {
@@ -108,7 +108,7 @@ func (e *Engine) capture(r *http.Request) (out *replayFile, err error) {
 		n, err := r.Body.Read(buf)
 		if n > 0 {
 			f.size += int64(n)
-			if f.size > maxRequest {
+			if f.size > maxRequest && !e.cfg.StatusOrRefusedOnly {
 				return nil, errSize
 			}
 			if r.ContentLength > 0 && f.size > r.ContentLength {

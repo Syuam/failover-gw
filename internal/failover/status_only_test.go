@@ -118,7 +118,7 @@ func TestSubImmediateResponses(t *testing.T) {
 		close(release)
 		body, err := io.ReadAll(reader)
 		resp.Body.Close()
-		if err != nil || backup.Load() != 0 || strings.Contains(string(body), "private-supplier") || !strings.Contains(string(body), map[bool]string{true: "response.completed", false: "error"}[strings.Contains(end, "completed")]) {
+		if err != nil || backup.Load() != 0 || string(body) != "data: "+end+"\n\n" {
 			t.Fatal(string(body), err, backup.Load())
 		}
 	}

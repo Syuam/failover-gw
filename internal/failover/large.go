@@ -50,13 +50,15 @@ func readRequest(r *http.Request) ([]byte, error) {
 // original JSON string interiors with a scatter/gather reader on every hop.
 // In spool mode detached values become file ranges before routing.
 type largeParts struct {
-	seed    uint64
-	prefix  []byte
-	values  []replayPart
-	file    *replayFile
-	opaque  bool
-	marker  []byte
-	history replayPart
+	disk         *diskEnvelope
+	mappedEffort bool
+	seed         uint64
+	prefix       []byte
+	values       []replayPart
+	file         *replayFile
+	opaque       bool
+	marker       []byte
+	history      replayPart
 }
 type partsKey struct{}
 
@@ -205,6 +207,9 @@ func (p *largeParts) restore(req *http.Request) error {
 	req.Body.Close()
 	if err != nil {
 		return err
+	}
+	if p.disk != nil {
+		return p.restoreDisk(req, buf)
 	}
 	var slices []replayPart
 	var total int64

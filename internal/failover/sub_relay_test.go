@@ -48,15 +48,13 @@ func TestSubRelayExactBytes(t *testing.T) {
 		}
 	}
 }
-func TestSubRelayErrors(t *testing.T) {
-	for _, body := range []string{"event: error\ndata: SECRET\n\n", "data: {\"type\":\"vendor.future\",\ndata: \"response\":{\"error\":{\"message\":\"SECRET\"}}}\n\n", "data: SECRET\nevent: response.failed\n\n", "data: {\"status\":\"failed\",\"message\":\"SECRET\"}", `{"error":{"message":"SECRET"}}`} {
-		w := subReply(t, "/v1/responses", true, ": keep\n\n"+body)
-		if !strings.HasPrefix(w.Body.String(), ": keep\n\n") || strings.Contains(w.Body.String(), "SECRET") || !strings.Contains(w.Body.String(), upstreamDiedMessage) {
-			t.Fatal(w.Body.String())
+func TestSubOpaqueSuccess(t *testing.T) {
+	for _, body := range []string{`{"error":{"message":"original"}}`, "data: " + strings.Repeat("x", 5<<20), "event: error\ndata: plaintext\n\n"} {
+		for _, stream := range []bool{true, false} {
+			w := subReply(t, "/v1/responses", stream, body)
+			if w.Code != 200 || w.Body.String() != body {
+				t.Fatal(w.Code, w.Body.Len())
+			}
 		}
-	}
-	w := subReply(t, "/v1/responses", false, `{"error":{"message":"SECRET"}}`)
-	if w.Code != 502 || strings.Contains(w.Body.String(), "SECRET") {
-		t.Fatal(w.Code, w.Body.String())
 	}
 }

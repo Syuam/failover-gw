@@ -40,6 +40,7 @@ func (e *Engine) Reconfigure(c *config.Config) (*Engine, error) {
 	}
 	n := NewEngine(c, client, health, e.metrics, e.log)
 	n.homes = e.homes
+	n.errorDB = e.errorDB
 	n.keys, n.audit, n.events, n.ts, n.store = e.keys, e.audit, e.events, e.ts, e.store
 	if c.EvidenceHalfLife == old.EvidenceHalfLife {
 		n.stats, n.keyStats, n.routeKeys = e.stats, e.keyStats, e.routeKeys

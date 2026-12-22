@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +117,7 @@ type Engine struct {
 	sharedSpool *replayStore
 	windows     windows
 	audit       *quality.Store
+	errorDB     *sql.DB
 	gate        admissionGate
 	spool       replayStore
 	routeKeys   *keyStats
@@ -392,7 +394,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid gateway key")
 		return
 	}
-	if r.ContentLength > maxRequest {
+	if r.ContentLength > maxRequest && !(e.cfg.StatusOrRefusedOnly && e.cfg.SpoolDir != "") {
 		writeError(w, 413, "request body too large")
 		return
 	}
@@ -423,7 +425,22 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		}
-		func() { defer func() { <-e.spool.workers }(); body, err = file.decode(r) }()
+		func() {
+			defer func() { <-e.spool.workers }()
+			if !e.cfg.StatusOrRefusedOnly || file.size <= largeThreshold {
+				body, err = file.decode(r)
+				return
+			}
+			body, err = file.pooledBody()
+			// Only older cross-protocol Chat routes require the in-memory translator.
+			if err == nil && r.URL.Path == "/v1/chat/completions" && file.size <= maxRequest && e.needsChatTranslation(body) {
+				diskBody, diskParts := body, file.parts
+				body, err = file.decode(r)
+				if err == errEnvelope {
+					body, file.parts, err = diskBody, diskParts, nil
+				}
+			}
+		}()
 		if err != nil {
 			captureError(w, err)
 			return
@@ -438,7 +455,7 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "read request body failed")
 		return
 	}
-	if len(body) > maxRequest {
+	if len(body) > maxRequest && file == nil {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
@@ -590,11 +607,16 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 	reqID := eventReqID()
+	if e.cfg.StatusOrRefusedOnly {
+		w.Header().Set("X-Failover-Request-ID", reqID)
+	}
 	var chain *auditChain
-	if e.audit != nil {
+	if e.audit != nil || e.errorDB != nil {
 		chain = &auditChain{id: reqID, group: groupName, model: meta.Model}
 		r = r.WithContext(context.WithValue(r.Context(), auditKey{}, chain))
-		defer chain.finish(e.audit)
+		if e.audit != nil {
+			defer chain.finish(e.audit)
+		}
 	}
 	var lastErr error
 	notifyOff := false
@@ -685,7 +707,10 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case outcomeDelivered:
 			// Only the winning hop contributes latency. Exclude generation after
 			// first effective output and downstream writes from routing scores.
-			ttft := firstOutput.Sub(hopStart).Seconds()
+			var ttft float64
+			if !firstOutput.IsZero() {
+				ttft = firstOutput.Sub(hopStart).Seconds()
+			}
 			e.stats.Observe(breaker, true, ttft)
 			e.stats.Observe(cand.up.Name, true, ttft)
 			if callerID != "" {
@@ -1192,6 +1217,12 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		return outcomeError, 0, fmt.Errorf("build request: %w", err)
 	}
 	if parts, ok := r.Context().Value(partsKey{}).(*largeParts); ok {
+		if parts.disk != nil {
+			copyParts := *parts
+			_, level := splitEffort(cand.target.Model)
+			copyParts.mappedEffort = level != ""
+			parts = &copyParts
+		}
 		if err := parts.restore(req); err != nil {
 			return outcomeError, 400, err
 		}
@@ -1210,6 +1241,9 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 			}
 			chain.add(started, cand, observedStatus, result, auditErr)
 			progress.record(&chain.rows[len(chain.rows)-1], result, cand.secondLimit)
+			if result == outcomeInterrupted {
+				chain.rows[len(chain.rows)-1].Interrupted = true
+			}
 		}
 		if stream && e.cfg.StatusOrRefusedOnly && (result == outcomeInterrupted || result == outcomeClientGone || result == outcomeWindow) {
 			e.logStreamFailure(chain, &progress, result, cause, started, *firstOutput, budget, cand.up.Name, clientModel, observedStatus)
@@ -1221,6 +1255,9 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		if r.Context().Err() != nil {
 			return outcomeClientGone, 0, r.Context().Err()
 		}
+		if e.cfg.StatusOrRefusedOnly {
+			e.archiveFailure(chain, cand, r, nil, err, started, cancel)
+		}
 		if errors.Is(context.Cause(hopCtx), ErrWindow) {
 			return outcomeWindow, 0, ErrWindow
 		}
@@ -1229,7 +1266,17 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 	observedStatus = resp.StatusCode
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
+	if e.cfg.StatusOrRefusedOnly && resp.StatusCode >= 200 && resp.StatusCode < 300 && sameProtocol(ad) {
+		result, code, cause = relaySubResponse(w, resp, hopCtx, r, firstOutput)
+		if result == outcomeInterrupted {
+			e.archiveFailure(chain, cand, r, resp, cause, started, cancel)
+		}
+		return result, code, cause
+	}
+	if resp.StatusCode != http.StatusOK && (!e.cfg.StatusOrRefusedOnly || resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		if e.cfg.StatusOrRefusedOnly {
+			e.archiveFailure(chain, cand, r, resp, nil, started, cancel)
+		}
 		if !e.cfg.StatusOrRefusedOnly {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		}
@@ -1289,9 +1336,6 @@ func (e *Engine) streamAttempt(w http.ResponseWriter, cand candidate, ad adapter
 		w.Header().Set("X-Failover-Retry", "exhausted")
 		writeSSEHeaders(w)
 		flush(w)
-		if sameProtocol(ad) {
-			return relaySubStream(w, br, ad, hopCtx, r, firstOutput, progress)
-		}
 	}
 	sawFinish := false
 	var pendingBytes int
@@ -1533,21 +1577,14 @@ func (e *Engine) nonStreamAttempt(w http.ResponseWriter, cand candidate, ad adap
 		}
 		return outcomeError, 0, err
 	}
-	converted := respBody
-	if e.cfg.StatusOrRefusedOnly && sameProtocol(ad) {
-		if explicitFailure(respBody, "") {
-			return outcomeError, 0, errors.New("upstream error envelope")
-		}
-	} else {
-		if !ad.effectiveBody(respBody) {
-			return outcomeEmpty, 0, errors.New("empty completion body")
-		}
-		converted, err = ad.convertBody(respBody)
-		if err != nil {
-			return outcomeError, 0, err
-		}
-		converted = canonicalResponse(converted, clientModel)
+	if !ad.effectiveBody(respBody) {
+		return outcomeEmpty, 0, errors.New("empty completion body")
 	}
+	converted, err := ad.convertBody(respBody)
+	if err != nil {
+		return outcomeError, 0, err
+	}
+	converted = canonicalResponse(converted, clientModel)
 	if e.cfg.ExposeUpstream {
 		w.Header().Set("X-Failover-Upstream", cand.up.Name)
 	}

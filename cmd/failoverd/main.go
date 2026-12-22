@@ -133,6 +133,14 @@ func main() {
 		defer audit.Close()
 		engine.SetAudit(audit)
 	}
+	if cfg.StatusOrRefusedOnly {
+		closeArchive, err := engine.OpenErrorArchive(*dbPath + ".errors.sqlite")
+		if err != nil {
+			logger.Error("cannot open private upstream error archive", "err", err)
+			os.Exit(1)
+		}
+		defer closeArchive()
+	}
 	live := &gateway{reg: reg, listenOverride: *listen}
 	live.install(cfg, engine)
 	if *socket != "" {
@@ -175,6 +183,7 @@ watch:
 			break watch
 		case <-ticker.C:
 			live.current.Load().engine.CheckWindows()
+			live.current.Load().engine.PruneErrors()
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
