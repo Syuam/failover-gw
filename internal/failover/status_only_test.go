@@ -76,6 +76,7 @@ func TestSubImmediateResponses(t *testing.T) {
 		release := make(chan struct{})
 		a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: sub2api.timing\ndata: {\"type\":\"sub2api.timing\"}\n\ndata: {\"type\":\"vendor.future\"}\n\n")
 			fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"reasoning\"}}\n\n")
 			w.(http.Flusher).Flush()
 			select {

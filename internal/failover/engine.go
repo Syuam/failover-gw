@@ -1174,7 +1174,7 @@ func (e *Engine) attempt(w http.ResponseWriter, r *http.Request, cand candidate,
 		if path == "/v1/responses" && cand.up.ResponsesMode == "messages" {
 			ad = newResponsesBridge(base)
 		} else {
-			ad = &nativeAdapter{route: base, path: strings.TrimPrefix(path, "/v1"), version: r.Header.Get("Anthropic-Version"), beta: strings.Join(r.Header.Values("Anthropic-Beta"), ",")}
+			ad = &nativeAdapter{allowExtensions: e.cfg.StatusOrRefusedOnly && path == "/v1/responses", route: base, path: strings.TrimPrefix(path, "/v1"), version: r.Header.Get("Anthropic-Version"), beta: strings.Join(r.Header.Values("Anthropic-Beta"), ",")}
 		}
 	}
 	if err != nil {
